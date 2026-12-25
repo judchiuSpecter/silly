@@ -10,6 +10,7 @@ import dev.photohub.shared.auth.DesktopCredentialStore
 import dev.photohub.shared.auth.DesktopRedirectCapture
 import dev.photohub.shared.auth.RedirectCapture
 import dev.photohub.shared.data.AccountsController
+import dev.photohub.shared.data.ArchiveController
 import dev.photohub.shared.data.FullscreenImageController
 import dev.photohub.shared.data.MediaInfoController
 import dev.photohub.shared.data.PhotoActionsController
@@ -36,6 +37,7 @@ fun main() {
     val koin = GlobalContext.get()
     val controller = koin.get<TimelineController>()
     val accounts = koin.get<AccountsController>()
+    val archiveController = koin.get<ArchiveController>()
     val settings = koin.get<SettingsStore>()
     val fullscreenImages = koin.get<FullscreenImageController>()
     val photoActions = koin.get<PhotoActionsController>()
@@ -52,6 +54,7 @@ fun main() {
             App(
                     controller = controller,
                     accounts = accounts,
+                    archiveController = archiveController,
                     refreshOnStart = true,
                     settings = settings,
                     fullscreenImages = fullscreenImages,

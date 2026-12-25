@@ -5,6 +5,7 @@ import dev.carlsen.mega.util.CancellationToken
 import dev.photohub.shared.auth.MegaAccountFactory.Account
 import dev.photohub.shared.model.RemoteMedia
 import dev.photohub.shared.model.SourceConfig
+import dev.photohub.shared.platform.cacheDir
 import dev.photohub.shared.platform.fileSize
 import dev.photohub.shared.platform.fileSystem
 import dev.photohub.shared.platform.renderThumbnail
@@ -61,10 +62,14 @@ class MegaSource(
         val excluded = setOfNotNull(fs.trash?.hash, fs.inbox?.hash)
         val seen = HashSet<String>()
         val items = mutableListOf<RemoteMedia>()
+        var manifestNode: Node? = null
 
         suspend fun walk(node: Node) {
             if (!seen.add(node.hash) || node.hash in excluded) return
             if (node.isFile) {
+                if (node.name == MEGA_DATE_MANIFEST_NAME && manifestNode == null) {
+                    manifestNode = node
+                }
                 val mime = MediaTypes.mimeTypeOf(node.name) ?: return
                 items += RemoteMedia(
                     remoteId = node.hash,
@@ -82,7 +87,10 @@ class MegaSource(
                     // renders one into the cache before the grid needs it.
                     thumbnailUrl = null,
                 )
-            } else if (node.isFolder) {
+            } else {
+                // Descend every non-file node, not just folders: the account
+                // root is type ROOT(2), for which isFolder is false, so
+                // checking isFolder here would never walk below the root.
                 for (child in account.mega.getChildren(node)) walk(child)
             }
         }
@@ -90,7 +98,20 @@ class MegaSource(
         val roots = listOfNotNull(fs.root) + fs.sroots
         for (root in roots) walk(root)
 
-        MediaPage(items.sortedByDescending { it.dateTakenEpochMs }, null)
+        // MEGA's node timestamp is the upload day and cannot be changed, so
+        // libraries Silly imported keep their real capture dates in the
+        // photohub-dates.json sidecar (see MegaDateManifest). A missing or
+        // unreadable manifest simply leaves node timestamps in charge.
+        val manifest = loadDateManifest(manifestNode)
+        val dated = if (manifest.isEmpty()) items else items.map { item ->
+            item.copy(
+                dateTakenEpochMs = resolveMegaDateTaken(
+                    item.displayName, manifest, item.dateTakenEpochMs,
+                ),
+            )
+        }
+
+        MediaPage(dated.sortedByDescending { it.dateTakenEpochMs }, null)
     }
 
     /**
@@ -161,6 +182,26 @@ class MegaSource(
             sizeBytes = fileSize(local.toString()) ?: 0L,
             dateTakenEpochMs = Clock.System.now().toEpochMilliseconds(),
         )
+    }
+
+    /**
+     * Downloads the date-manifest sidecar, if the account has one. Any failure
+     * yields an empty manifest: dates are a nicety, never a reason to fail a
+     * listing that otherwise worked.
+     */
+    private suspend fun loadDateManifest(node: Node?): Map<String, Long> {
+        if (node == null) return emptyMap()
+        val dir = cacheDir / "mega-dates"
+        val tmp = dir / MEGA_DATE_MANIFEST_NAME
+        return try {
+            fileSystem.createDirectories(dir)
+            downloadNode(node, tmp) { }
+            parseMegaDateManifest(fileSystem.read(tmp) { readUtf8() })
+        } catch (t: Throwable) {
+            emptyMap()
+        } finally {
+            runCatching { fileSystem.delete(tmp) }
+        }
     }
 
     private fun nodeFor(hash: String): Node =

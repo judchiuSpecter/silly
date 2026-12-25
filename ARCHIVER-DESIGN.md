@@ -2,9 +2,12 @@
 
 ## Implemented behaviour (supersedes the draft below)
 
-The archiver now runs **inside PhotoHub itself** on Android and desktop, as an
-occasional, user-triggered action in Sources → "Archive old photos to NAS". It
-is not a separate bash/Python service and has no schedule.
+The archiver now runs **inside Silly itself** on Android and desktop, as an
+occasional, user-triggered action in Sources → "Archive old photos to NAS"
+(pick a NAS destination and a cutoff age, then confirm). It is not a separate
+bash/Python service and has no schedule. `ArchiveController.requestRun` runs
+the work off the UI scope, so leaving the screen mid-run cannot cancel a
+verified copy halfway.
 
 For every linked Google Drive and MEGA instance, items older than the chosen
 cutoff are downloaded, copied under
@@ -16,8 +19,65 @@ Android the run is refused unless the active connection is Wi-Fi/unmetered.
 After a run, refresh the timeline so archived rows move from the cloud source
 to the NAS source.
 
+Deleting an item **from the NAS source** does not remove the file: it is
+renamed into `.silly-trash/` under the share root, preserving its relative
+path (empty that folder manually in QTS/File Station when its contents are no
+longer wanted). After Gate 2 the NAS may hold the only copy of a photo, so a
+mistaken prune has to stay recoverable.
+
+Imported MEGA libraries keep real capture dates in a `photohub-dates.json`
+sidecar in the MEGA `PhotoHub/` folder — MEGA node timestamps are immutable
+upload days, and Silly's MEGA listing applies the manifest over them.
+`MegaUploadTarget` merges an entry for each file uploaded from a real desktop
+path (never for temporary/cache copies, whose mtimes are not capture dates).
+
 The draft below described an earlier standalone-service idea and is retained
 for background only.
+
+### Photo archival flow (iPhone / Android → MEGA → NAS)
+
+Diagram (sketchy/hand-drawn Excalidraw): [`docs/photos-archival.excalidraw`](docs/photos-archival.excalidraw)
+— open at [excalidraw.com](https://excalidraw.com), share link
+https://excalidraw.com/#json=qBEEVQsqwXBa-k9xH5X5l,6g3uKAdbRXpwdtZDCn-dGw,
+regenerate with `python3 docs/build_photos_archival.py`.
+
+The household flow this archiver serves, end to end:
+
+1. **Capture.** iPhone photos back up to iCloud Photos; Android photos back
+   up to Google Photos. Both phones also hold the originals locally.
+2. **Ingest to MEGA (Silly drives).** The Android lane is deliberately
+   **MediaStore-direct**: Silly's LOCAL source uploads to MEGA as the Local
+   Photo Sync target (or items are Moved explicitly), and Google Photos is
+   a parallel phone-side backup that Silly never reads — there is no Google
+   Photos source, and Silly's Drive source is not one either (with the
+   `drive.file` scope it can only see copies Silly itself uploaded). A
+   Takeout import source remains a possible future bridge for cloud-only
+   Photos libraries. On the Linux desktop, an exported iCloud backup
+   folder (e.g. `~/Pictures/iCloudBackup`) is already walked by the desktop
+   LOCAL source (default root `~/Pictures`, recursive), and **Sync now**
+   drains the upload queue to the MEGA target in batches on a background
+   thread — repeatable every time a fresh backup lands, no ad-hoc scripts.
+   Capture dates land in `photohub-dates.json`.
+3. **Gate 1 — free the phone clouds.** Only once the MEGA copy is verified
+   (Move deletes its source only after SHA-256 verification; the queue
+   dedupes by content hash). Silly has **no iCloud or Google Photos
+   connector**, so deleting those cloud originals is manual — see the
+   checklist card in Sources. iCloud deletions sit in Recently Deleted for
+   30 days; Google Photos deletions go to its Trash. Keep the cloud copy
+   until the MEGA copy is confirmed in the timeline. Note the Android
+   subtlety: deleting the Google Photos *cloud* copy frees Google quota
+   but leaves the device original in Silly's LOCAL source untouched (and
+   deleting/moving LOCAL in Silly does not delete the Google Photos copy)
+   — device space and cloud space are two separate gates there.
+4. **Gate 2 — MEGA → QNAP.** Either Move items from MEGA to the NAS source
+   (explicit destination per operation, copy + SHA-256 verify + delete
+   source), or run the bulk archiver above for everything older than a
+   cutoff. MEGA is transit only; its copy is deleted after NAS verification.
+5. **Manage & prune on the NAS.** Silly (Android or Linux desktop) browses
+   the merged timeline including the NAS archive, bulk-selects by
+   date/size/source/state/name/type, and prunes with Delete/Move. NAS
+   deletes go to `.silly-trash` (above), so pruning the only copy is
+   recoverable until the trash is emptied by hand.
 
 ## Original draft (standalone service; not implemented)
 

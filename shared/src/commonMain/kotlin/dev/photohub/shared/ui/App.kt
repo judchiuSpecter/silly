@@ -26,6 +26,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import dev.photohub.shared.data.AccountsController
+import dev.photohub.shared.data.ArchiveController
 import dev.photohub.shared.data.FullscreenImageController
 import dev.photohub.shared.data.MediaInfo
 import dev.photohub.shared.data.MediaInfoController
@@ -53,6 +54,7 @@ private enum class Screen { TIMELINE, ACCOUNTS }
 fun App(
     controller: TimelineController,
     accounts: AccountsController? = null,
+    archiveController: ArchiveController? = null,
     refreshOnStart: Boolean = true,
     settings: SettingsStore = SettingsStore(),
     fullscreenImages: FullscreenImageController? = null,
@@ -298,6 +300,7 @@ fun App(
                         Screen.ACCOUNTS -> accounts?.let {
                             AccountsScreen(
                                 controller = it,
+                                archiveController = archiveController,
                                 themeMode = prefs.themeMode,
                                 onThemeModeChange = settings::setThemeMode,
                                 confirmDelete = prefs.confirmDelete,

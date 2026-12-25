@@ -190,12 +190,17 @@ expect class BackgroundScheduler() {
      *
      * Called when a cloud becomes (or stops being) the upload target, so the
      * schedule follows the account rather than running against a cloud that is
-     * not linked. A no-op on platforms without camera upload — desktop has no
-     * camera roll, so there is nothing to upload from.
+     * not linked. No-op on desktop: there is no camera roll to watch, and
+     * desktop ingest is the explicit [requestUploadNow] drain instead (a
+     * folder under Pictures → the upload target).
      */
     fun setCameraUploadEnabled(enabled: Boolean)
 
-    /** Requests one upload pass now, for an explicit user action. */
+    /**
+     * Requests one upload pass now, for an explicit user action. On desktop
+     * this drains the queue to empty (scan batch → upload → repeat) on a
+     * background thread; on Android it enqueues the one-shot worker.
+     */
     fun requestUploadNow()
 
     fun cancelAll()
