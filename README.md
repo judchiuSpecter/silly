@@ -253,6 +253,19 @@ first), skipping videos over 50 MB. An account-wide storage figure is fetched
 only when the Sources screen opens. HEIC/HEIF files are indexed, but desktop
 thumbnail generation needs an ImageIO HEIF plugin to display them.
 
+## Photo archival flow
+
+iPhone → iCloud Photos and Android → Google Photos are the capture lanes.
+Silly drives the rest: LOCAL sources upload/Move to MEGA
+(`PhotoHub/YYYY/MM/`, capture dates kept in `photohub-dates.json` because
+MEGA timestamps are immutable), Gate 1 frees the phone clouds only after the
+MEGA copy verifies (manual today — Silly has no iCloud/Google Photos
+connector; see the checklist card in Sources), and Gate 2 moves MEGA →
+QNAP NAS (explicit Move, or Sources → "Archive old photos to NAS" for bulk
+cutoff runs), deleting the MEGA copy after SHA-256 verification. NAS deletes
+go to `.silly-trash/` under the share root rather than being removed.
+Full description: [ARCHIVER-DESIGN.md](ARCHIVER-DESIGN.md).
+
 ## Milestone status
 
 | Milestone | Scope | Status |
@@ -260,9 +273,9 @@ thumbnail generation needs an ImageIO HEIF plugin to display them.
 | **M1** | KMP scaffold, SQLDelight schema, `expect`/`actual` stubs, both apps compile with empty timeline | **done — verified on device** |
 | **M2** | Local source: MediaStore (Android) + directory walk (desktop), date-grouped grid, thumbnails | **done — 1,212 items indexed on a Galaxy S21+, 22 on desktop** |
 | **M3** | Google Drive source + camera-upload pipeline | **desktop verified end-to-end: real sign-in, upload, and index against a live Drive account. Phone sign-in pending a console toggle** |
-| **M4** | MEGA source + multi-instance sources | implemented — login, list, thumbnail cache, upload target, quota; live-account verification pending |
+| **M4** | MEGA source + multi-instance sources | **done — login, list, upload target, quota verified on a live account (916 items indexed on S21)** |
 | **M5** | OneDrive source | not started |
-| **M6** | Takeout import, NAS archive source, installers, polish | not started |
+| **M6** | Takeout import, NAS archive source, installers, polish | **NAS source + bulk archiver done** (File Station listing, SFTP writes, ~96k archive); Takeout import still planned |
 
 ## MEGA decision
 

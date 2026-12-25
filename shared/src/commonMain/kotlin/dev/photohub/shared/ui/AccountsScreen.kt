@@ -155,6 +155,8 @@ fun AccountsScreen(
             )
         }
 
+        CloudCleanupCard()
+
         state.message?.let { message ->
             Card(Modifier.fillMaxWidth()) {
                 Text(
@@ -638,6 +640,46 @@ private fun ArchiveCard(
                 TextButton(onClick = { showConfirm = false }) { Text("Cancel") }
             },
         )
+    }
+}
+
+/**
+ * Gate-1 checklist for the iCloud / Google Photos lanes. Silly has no
+ * connector for either library (and Google's Drive source cannot see the
+ * Photos library at all), so freeing those cloud quotas stays a manual
+ * step — this card keeps the safe order in front of the user: verified
+ * MEGA copy first, cloud delete second, trash-emptying last.
+ */
+@Composable
+private fun CloudCleanupCard() {
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                "Free the iCloud / Google Photos lanes",
+                style = MaterialTheme.typography.titleMedium,
+            )
+            Text(
+                "Silly cannot see or delete iCloud Photos or Google Photos " +
+                    "libraries, so this last step is manual:",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            val steps = listOf(
+                "1. Move the photos to MEGA in Silly (or use it as the Local " +
+                    "Photo Sync target) and wait for Done — Move deletes the " +
+                    "source only after verifying the copy.",
+                "2. Refresh and check the MEGA copies appear in the timeline " +
+                    "with the right dates.",
+                "3. Delete the originals in iCloud Photos / Google Photos. " +
+                    "iCloud deletions sit in Recently Deleted (30 days); " +
+                    "Google Photos deletions go to its Trash.",
+                "4. Empty Recently Deleted / Trash only once the MEGA copy " +
+                    "is confirmed. Keep the cloud original until then.",
+            )
+            for (step in steps) {
+                Text(step, style = MaterialTheme.typography.bodyMedium)
+            }
+        }
     }
 }
 
