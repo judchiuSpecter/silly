@@ -40,9 +40,14 @@ The household flow this archiver serves, end to end:
 
 1. **Capture.** iPhone photos back up to iCloud Photos; Android photos back
    up to Google Photos. Both phones also hold the originals locally.
-2. **Ingest to MEGA (Silly drives).** On Android, Silly's LOCAL (MediaStore)
-   source uploads to MEGA as the Local Photo Sync target, or items are
-   Moved to MEGA explicitly. On the Linux desktop, an exported iCloud backup
+2. **Ingest to MEGA (Silly drives).** The Android lane is deliberately
+   **MediaStore-direct**: Silly's LOCAL source uploads to MEGA as the Local
+   Photo Sync target (or items are Moved explicitly), and Google Photos is
+   a parallel phone-side backup that Silly never reads — there is no Google
+   Photos source, and Silly's Drive source is not one either (with the
+   `drive.file` scope it can only see copies Silly itself uploaded). A
+   Takeout import source remains a possible future bridge for cloud-only
+   Photos libraries. On the Linux desktop, an exported iCloud backup
    folder (e.g. `~/Pictures/iCloudBackup`) is already walked by the desktop
    LOCAL source (default root `~/Pictures`, recursive), and **Sync now**
    drains the upload queue to the MEGA target in batches on a background
@@ -51,12 +56,14 @@ The household flow this archiver serves, end to end:
 3. **Gate 1 — free the phone clouds.** Only once the MEGA copy is verified
    (Move deletes its source only after SHA-256 verification; the queue
    dedupes by content hash). Silly has **no iCloud or Google Photos
-   connector**, so deleting those originals is manual — see the checklist
-   card in Sources. iCloud deletions sit in Recently Deleted for 30 days;
-   Google Photos deletions go to its Trash. Keep the cloud copy until the
-   MEGA copy is confirmed in the timeline. (Silly's Drive source is not
-   Google Photos: with the `drive.file` scope it can only see copies Silly
-   itself uploaded.)
+   connector**, so deleting those cloud originals is manual — see the
+   checklist card in Sources. iCloud deletions sit in Recently Deleted for
+   30 days; Google Photos deletions go to its Trash. Keep the cloud copy
+   until the MEGA copy is confirmed in the timeline. Note the Android
+   subtlety: deleting the Google Photos *cloud* copy frees Google quota
+   but leaves the device original in Silly's LOCAL source untouched (and
+   deleting/moving LOCAL in Silly does not delete the Google Photos copy)
+   — device space and cloud space are two separate gates there.
 4. **Gate 2 — MEGA → QNAP.** Either Move items from MEGA to the NAS source
    (explicit destination per operation, copy + SHA-256 verify + delete
    source), or run the bulk archiver above for everything older than a

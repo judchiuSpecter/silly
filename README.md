@@ -258,9 +258,12 @@ thumbnail generation needs an ImageIO HEIF plugin to display them.
 iPhone → iCloud Photos and Android → Google Photos are the capture lanes.
 Silly drives the rest: LOCAL sources upload/Move to MEGA
 (`PhotoHub/YYYY/MM/`, capture dates kept in `photohub-dates.json` because
-MEGA timestamps are immutable), Gate 1 frees the phone clouds only after the
-MEGA copy verifies (manual today — Silly has no iCloud/Google Photos
-connector; see the checklist card in Sources), and Gate 2 moves MEGA →
+MEGA timestamps are immutable). The Android lane is MediaStore-direct —
+Silly uploads the device's LOCAL source and never reads Google Photos
+(it stays a parallel phone backup; the Drive source is not Photos either).
+Gate 1 frees the phone clouds only after the MEGA copy verifies (manual
+today — Silly has no iCloud/Google Photos connector; see the checklist
+card in Sources), and Gate 2 moves MEGA →
 QNAP NAS (explicit Move, or Sources → "Archive old photos to NAS" for bulk
 cutoff runs), deleting the MEGA copy after SHA-256 verification. NAS deletes
 go to `.silly-trash/` under the share root rather than being removed.

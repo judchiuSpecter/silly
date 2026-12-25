@@ -667,12 +667,17 @@ private fun CloudCleanupCard() {
             val steps = listOf(
                 "1. Move the photos to MEGA in Silly (or use it as the Local " +
                     "Photo Sync target) and wait for Done — Move deletes the " +
-                    "source only after verifying the copy.",
+                    "source only after verifying the copy. On Android the " +
+                    "lane is Silly's LOCAL source: Google Photos is a " +
+                    "parallel phone backup Silly does not read.",
                 "2. Refresh and check the MEGA copies appear in the timeline " +
                     "with the right dates.",
-                "3. Delete the originals in iCloud Photos / Google Photos. " +
-                    "iCloud deletions sit in Recently Deleted (30 days); " +
-                    "Google Photos deletions go to its Trash.",
+                "3. Delete the originals in iCloud Photos / Google Photos to " +
+                    "free those cloud quotas. iCloud deletions sit in " +
+                    "Recently Deleted (30 days); Google Photos deletions go " +
+                    "to its Trash. Deleting the Google Photos cloud copy " +
+                    "does not touch the device original in Silly's LOCAL " +
+                    "source (and vice versa).",
                 "4. Empty Recently Deleted / Trash only once the MEGA copy " +
                     "is confirmed. Keep the cloud original until then.",
             )
