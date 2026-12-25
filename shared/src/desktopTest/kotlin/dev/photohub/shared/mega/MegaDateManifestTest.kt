@@ -1,5 +1,8 @@
 package dev.photohub.shared.mega
 
+import dev.photohub.shared.source.mega.parseMegaDateManifest
+import dev.photohub.shared.source.mega.resolveMegaDateTaken
+import dev.photohub.shared.source.mega.serializeMegaDateManifest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue

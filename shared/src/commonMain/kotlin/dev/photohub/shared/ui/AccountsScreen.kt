@@ -23,6 +23,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.Switch
 import androidx.compose.material3.TextButton
@@ -43,9 +44,11 @@ import androidx.compose.ui.unit.dp
 import dev.photohub.shared.data.AccountsController
 import dev.photohub.shared.data.AccountsController.LinkState
 import dev.photohub.shared.data.AccountsController.SourceAccount
+import dev.photohub.shared.data.ArchiveController
 import dev.photohub.shared.data.ThemeMode
 import dev.photohub.shared.model.SourceType
 import kotlinx.coroutines.launch
+import kotlin.time.Clock
 
 /**
  * Sources screen: every configured source instance, an "add source" picker, and
@@ -58,6 +61,7 @@ import kotlinx.coroutines.launch
 @Composable
 fun AccountsScreen(
     controller: AccountsController,
+    archiveController: ArchiveController? = null,
     themeMode: ThemeMode,
     onThemeModeChange: (ThemeMode) -> Unit,
     confirmDelete: Boolean = true,
@@ -136,6 +140,19 @@ fun AccountsScreen(
             modifier = Modifier.fillMaxWidth(),
         ) {
             Text("+ Add source")
+        }
+
+        if (archiveController != null) {
+            ArchiveCard(
+                controller = archiveController,
+                nasSources = state.sources.filter {
+                    it.type == SourceType.NAS_ARCHIVE && it.enabled && it.state == LinkState.LINKED
+                },
+                hasCloudSource = state.sources.any {
+                    (it.type == SourceType.GOOGLE_DRIVE || it.type == SourceType.MEGA) &&
+                        it.state == LinkState.LINKED
+                },
+            )
         }
 
         state.message?.let { message ->
@@ -504,6 +521,126 @@ private fun SourceCard(
 }
 
 /** Two single-slot roles, always visible so they cannot be confused. */
+/**
+ * Bulk cloud → NAS archive (Gate 2 of the photo archival flow): copies
+ * Drive/MEGA items older than the cutoff to the chosen NAS, verifies each
+ * copy by SHA-256 read-back, and only then deletes the cloud original.
+ * Explicitly user-triggered; the controller owns the work off Compose scope.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ArchiveCard(
+    controller: ArchiveController,
+    nasSources: List<SourceAccount>,
+    hasCloudSource: Boolean,
+) {
+    val state by controller.state.collectAsState()
+    var selectedNasId by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(nasSources) {
+        if (nasSources.none { it.id == selectedNasId }) {
+            selectedNasId = nasSources.firstOrNull()?.id
+        }
+    }
+    var cutoffDays by remember { mutableStateOf(90) }
+    var showConfirm by remember { mutableStateOf(false) }
+    val selectedNas = nasSources.firstOrNull { it.id == selectedNasId }
+
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Archive old photos to NAS", style = MaterialTheme.typography.titleMedium)
+            Text(
+                "Copies cloud photos and videos older than the cutoff to the NAS, " +
+                    "verifies each copy (SHA-256), and only then deletes the cloud " +
+                    "original. Anything that fails keeps its cloud copy and is " +
+                    "retried on the next run.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (nasSources.isEmpty()) {
+                Text(
+                    "Connect a NAS source first (Add source → NAS).",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                Text("NAS destination", style = MaterialTheme.typography.labelLarge)
+                for (nas in nasSources) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.clickable { selectedNasId = nas.id },
+                    ) {
+                        RadioButton(
+                            selected = selectedNasId == nas.id,
+                            onClick = { selectedNasId = nas.id },
+                        )
+                        Text(nas.displayName)
+                    }
+                }
+            }
+            Text("Older than", style = MaterialTheme.typography.labelLarge)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                for (days in listOf(30, 90, 180, 365)) {
+                    if (days == cutoffDays) {
+                        Button(onClick = { cutoffDays = days }) { Text("$days days") }
+                    } else {
+                        OutlinedButton(onClick = { cutoffDays = days }) { Text("$days days") }
+                    }
+                }
+            }
+            if (!hasCloudSource) {
+                Text(
+                    "Connect Drive or MEGA first — there is nothing to archive from.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Button(
+                onClick = { showConfirm = true },
+                enabled = selectedNas != null && hasCloudSource && !state.running,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("Archive to NAS…")
+            }
+            if (state.running) {
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+            }
+            state.message?.let { message ->
+                Text(message, style = MaterialTheme.typography.bodyMedium)
+            }
+        }
+    }
+
+    if (showConfirm && selectedNas != null) {
+        AlertDialog(
+            onDismissRequest = { showConfirm = false },
+            title = { Text("Archive older than $cutoffDays days?") },
+            text = {
+                Text(
+                    "Photos and videos older than $cutoffDays days in linked " +
+                        "Drive/MEGA will be copied to ${selectedNas.displayName}, " +
+                        "verified, and then deleted from the cloud. This can take " +
+                        "a while and only runs on unmetered network.",
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showConfirm = false
+                        val cutoffEpochMs = Clock.System.now().toEpochMilliseconds() -
+                            cutoffDays * 86_400_000L
+                        controller.requestRun(cutoffEpochMs, selectedNas.id)
+                    },
+                ) {
+                    Text("Archive")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showConfirm = false }) { Text("Cancel") }
+            },
+        )
+    }
+}
+
 @Composable
 private fun TargetsCard(syncTarget: String?) {
     Card(Modifier.fillMaxWidth()) {

@@ -18,6 +18,7 @@ import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import dev.photohub.shared.auth.AndroidRedirectCapture
 import dev.photohub.shared.data.AccountsController
+import dev.photohub.shared.data.ArchiveController
 import dev.photohub.shared.data.FullscreenImageController
 import dev.photohub.shared.data.MediaInfoController
 import dev.photohub.shared.data.PhotoActionsController
@@ -30,6 +31,7 @@ import org.koin.android.ext.android.inject
 class MainActivity : ComponentActivity() {
     private val controller: TimelineController by inject()
     private val accounts: AccountsController by inject()
+    private val archiveController: ArchiveController by inject()
     private val redirectCapture: AndroidRedirectCapture by inject()
     private val settings: SettingsStore by inject()
     private val fullscreenImages: FullscreenImageController by inject()
@@ -62,6 +64,7 @@ class MainActivity : ComponentActivity() {
             App(
                 controller = controller,
                 accounts = accounts,
+                archiveController = archiveController,
                 refreshOnStart = granted,
                 settings = settings,
                 fullscreenImages = fullscreenImages,

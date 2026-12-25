@@ -12,9 +12,15 @@ import dev.photohub.shared.platform.isUnmeteredNetwork
 import dev.photohub.shared.source.MediaSource
 import dev.photohub.shared.source.SourceRegistry
 import dev.photohub.shared.source.nas.NasSourceConfig
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.datetime.Instant
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
@@ -26,11 +32,12 @@ import java.util.UUID
  * Occasional cloud → NAS bulk archiver.
  *
  * This is deliberately not a background job: it deletes from the cloud, so the
- * user starts it explicitly from Sources after choosing a cutoff date. The
- * destination is the source marked as the archive target (which must be a NAS
- * for this bulk flow). Only linked cloud sources are considered, and a cloud
- * item is deleted only after a byte-identical copy has been verified. Every
- * failure keeps the cloud original and moves on to the next item.
+ * user starts it explicitly from Sources after choosing a cutoff date and a
+ * NAS destination. (The legacy designated-move-target flag is still honoured
+ * when no destination is passed.) Only linked cloud sources are considered,
+ * and a cloud item is deleted only after a byte-identical copy has been
+ * verified. Every failure keeps the cloud original and moves on to the next
+ * item.
  */
 class ArchiveController(
     private val repository: MediaRepository,
@@ -64,6 +71,18 @@ class ArchiveController(
     private val _state = MutableStateFlow(State())
     val state: StateFlow<State> = _state.asStateFlow()
 
+    // A run touches every old cloud original and can take minutes. Like
+    // PhotoActionsController, it must outlive the composable that started it:
+    // dismissing a dialog or rotating mid-batch must not cancel deletes
+    // halfway through a verified copy.
+    private val archiveScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var archiveJob: Job? = null
+
+    /** Linked, enabled NAS sources the archive card can offer as destinations. */
+    fun archiveTargets(): List<SourceConfig> = repository.allSources().filter {
+        it.enabled && it.type == SourceType.NAS_ARCHIVE && nas.isLinked(it.id)
+    }
+
     /** True when the button can do anything useful right now. */
     fun canArchive(): Boolean {
         val target = repository.moveTarget()
@@ -73,7 +92,20 @@ class ArchiveController(
             all.any { it.enabled && it.isCloudSource() && it.isLinked() }
     }
 
-    suspend fun run(cutoffEpochMs: Long): Result<Summary> {
+    /** Starts a run outside Compose's scope; ignored if one is already running. */
+    fun requestRun(cutoffEpochMs: Long, nasSourceId: String?, onComplete: () -> Unit = {}) {
+        if (archiveJob?.isActive == true || _state.value.running) return
+        archiveJob = archiveScope.launch {
+            run(cutoffEpochMs, nasSourceId)
+            withContext(Dispatchers.Main) { onComplete() }
+        }
+    }
+
+    fun clearMessage() {
+        if (!_state.value.running) _state.value = State()
+    }
+
+    suspend fun run(cutoffEpochMs: Long, nasSourceId: String? = null): Result<Summary> {
         if (_state.value.running) {
             return Result.failure(IllegalStateException("An archive run is already in progress"))
         }
@@ -84,10 +116,14 @@ class ArchiveController(
         }
 
         val all = repository.allSources()
-        val target = repository.moveTarget()
+        val target = if (nasSourceId != null) {
+            all.firstOrNull { it.id == nasSourceId }
+        } else {
+            repository.moveTarget()
+        }
         val nasConfig = target?.takeIf {
             it.enabled && it.type == SourceType.NAS_ARCHIVE && nas.isLinked(it.id)
-        } ?: return fail("Choose a connected NAS as the archive target in Settings first.")
+        } ?: return fail("Choose a connected NAS archive in Settings first.")
         val clouds = all.filter { it.enabled && it.isCloudSource() && it.isLinked() }
         if (clouds.isEmpty()) return fail("Connect a cloud source in Settings first.")
 

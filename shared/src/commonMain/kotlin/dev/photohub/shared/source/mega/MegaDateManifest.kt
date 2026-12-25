@@ -1,6 +1,7 @@
 package dev.photohub.shared.source.mega
 
-import kotlinx.serialization.encodeToString
+import kotlinx.serialization.builtins.MapSerializer
+import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
 
 /**
@@ -41,7 +42,10 @@ fun parseMegaDateManifest(jsonText: String?): Map<String, Long> {
 
 /** Serialises deterministically (sorted keys) so diffs stay readable. */
 fun serializeMegaDateManifest(manifest: Map<String, Long>): String =
-    manifestJson.encodeToString(manifest.toSortedMap())
+    manifestJson.encodeToString(
+        MapSerializer(String.serializer(), Long.serializer()),
+        manifest.toSortedMap(),
+    )
 
 /** The date [MegaSource] should report for [displayName]. */
 fun resolveMegaDateTaken(

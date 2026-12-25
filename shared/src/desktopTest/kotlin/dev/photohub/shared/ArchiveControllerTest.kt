@@ -136,6 +136,7 @@ class ArchiveControllerTest {
         cloudSource: MediaSource,
         nas: NasAccounts,
         networkAllowed: () -> Boolean = { true },
+        setLegacyMoveTarget: Boolean = true,
     ): ArchiveController {
         val driver = JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY)
         PhotoHubDatabase.Schema.create(driver)
@@ -152,7 +153,7 @@ class ArchiveControllerTest {
             configJson = """{"host":"nas.test","port":22,"username":"u","remotePath":"/share/Photos"}""",
         )
         // The legacy bulk mover follows the one designated Move destination.
-        repository.setMoveTarget("nas_test")
+        if (setLegacyMoveTarget) repository.setMoveTarget("nas_test")
         return ArchiveController(
             repository = repository,
             sources = SourceRegistry(
@@ -221,6 +222,27 @@ class ArchiveControllerTest {
 
         assertEquals(0, source.downloads)
         assertEquals(0, nas.copyCalls)
+        assertEquals(listOf("old"), source.deletedIds)
+    }
+
+    @Test
+    fun explicitNasDestinationDoesNotNeedLegacyMoveTarget() = runTest {
+        val source = FakeCloudSource(
+            config = SourceConfig("mega_test", SourceType.MEGA, "MEGA", true, false, "{}"),
+            items = listOf(media("old", 100L)),
+        )
+        val nas = FakeNas()
+        val controller = harness(source, nas, setLegacyMoveTarget = false)
+
+        // The button-facing legacy check stays target-less...
+        assertFalse(controller.canArchive())
+        assertEquals(listOf("nas_test"), controller.archiveTargets().map { it.id })
+
+        // ...but an explicitly chosen NAS destination archives just the same.
+        val result = controller.run(cutoffEpochMs = 5_000L, nasSourceId = "nas_test")
+
+        assertTrue(result.isSuccess)
+        assertEquals(1, result.getOrThrow().archived)
         assertEquals(listOf("old"), source.deletedIds)
     }
 
