@@ -44,8 +44,10 @@ The household flow this archiver serves, end to end:
    source uploads to MEGA as the Local Photo Sync target, or items are
    Moved to MEGA explicitly. On the Linux desktop, an exported iCloud backup
    folder (e.g. `~/Pictures/iCloudBackup`) is already walked by the desktop
-   LOCAL source, so the same upload/queue path applies; capture dates land
-   in `photohub-dates.json`.
+   LOCAL source (default root `~/Pictures`, recursive), and **Sync now**
+   drains the upload queue to the MEGA target in batches on a background
+   thread — repeatable every time a fresh backup lands, no ad-hoc scripts.
+   Capture dates land in `photohub-dates.json`.
 3. **Gate 1 — free the phone clouds.** Only once the MEGA copy is verified
    (Move deletes its source only after SHA-256 verification; the queue
    dedupes by content hash). Silly has **no iCloud or Google Photos
