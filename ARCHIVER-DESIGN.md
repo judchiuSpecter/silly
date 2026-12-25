@@ -36,6 +36,11 @@ for background only.
 
 ### Photo archival flow (iPhone / Android → MEGA → NAS)
 
+Diagram (sketchy/hand-drawn Excalidraw): [`docs/photos-archival.excalidraw`](docs/photos-archival.excalidraw)
+— open at [excalidraw.com](https://excalidraw.com), share link
+https://excalidraw.com/#json=qBEEVQsqwXBa-k9xH5X5l,6g3uKAdbRXpwdtZDCn-dGw,
+regenerate with `python3 docs/build_photos_archival.py`.
+
 The household flow this archiver serves, end to end:
 
 1. **Capture.** iPhone photos back up to iCloud Photos; Android photos back

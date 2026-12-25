@@ -269,6 +269,11 @@ cutoff runs), deleting the MEGA copy after SHA-256 verification. NAS deletes
 go to `.silly-trash/` under the share root rather than being removed.
 Full description: [ARCHIVER-DESIGN.md](ARCHIVER-DESIGN.md).
 
+**Diagram (sketchy):** [`docs/photos-archival.excalidraw`](docs/photos-archival.excalidraw)
+— drag it into [excalidraw.com](https://excalidraw.com) to view/edit, or use
+the share link https://excalidraw.com/#json=qBEEVQsqwXBa-k9xH5X5l,6g3uKAdbRXpwdtZDCn-dGw.
+Regenerate it with `python3 docs/build_photos_archival.py`.
+
 ## Milestone status
 
 | Milestone | Scope | Status |
