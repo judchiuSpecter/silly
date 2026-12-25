@@ -23,6 +23,7 @@ import net.schmizz.sshj.transport.verification.PromiscuousVerifier
 import net.schmizz.sshj.xfer.FileSystemFile
 import okio.Path
 import java.io.File
+import java.util.UUID
 
 /**
  * NAS archive as a PhotoHub media source, reached over SFTP.
@@ -198,16 +199,36 @@ class NasMediaSource(
         }
     }
 
-    /** Deletes only a file we listed under the configured share root. */
+    /**
+     * Deletes only a file we listed under the configured share root — by
+     * moving it into `.silly-trash` under that root (preserving its relative
+     * path), never by removing it. After the cloud copies are gone the NAS
+     * may hold the only copy of a photo, so a mistaken prune must stay
+     * recoverable: empty `.silly-trash` manually in QTS/File Station when
+     * its contents are no longer wanted. Trashed files are dot-folders, so
+     * the File Station listing already skips them.
+     */
     override suspend fun delete(item: RemoteMedia): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val root = settings.remotePath.ifBlank { "/" }.trimEnd('/')
-            val prefix = if (root.isEmpty() || root == "/") "/" else "$root/"
+            val prefix = if (root.isEmpty()) "/" else "$root/"
             require(item.remoteId.startsWith(prefix)) {
                 "Refusing to delete a NAS file outside the configured folder"
             }
+            require(!isNasTrashPath(item.remoteId, root)) {
+                "Refusing to delete a file that is already in the NAS trash folder"
+            }
             withClient { ssh ->
-                ssh.newSFTPClient().use { sftp -> sftp.rm(item.remoteId) }
+                ssh.newSFTPClient().use { sftp ->
+                    var dest = nasTrashPath(item.remoteId, root)
+                    if (runCatching { sftp.stat(dest) }.getOrNull() != null) {
+                        dest = nasTrashPath(
+                            item.remoteId, root, UUID.randomUUID().toString().take(8),
+                        )
+                    }
+                    sftp.mkdirs(dest.substringBeforeLast('/'))
+                    sftp.rename(item.remoteId, dest)
+                }
             }
         }
     }
@@ -330,6 +351,36 @@ class NasMediaSource(
         const val MAX_VIDEO_THUMB_BYTES = 50L * 1024 * 1024
 
         /** QTS system folders that live inside every share; never real photos. */
-        val SKIPPED_DIR_NAMES = setOf("@Recycle", ".@__thumb", ".streams")
+        val SKIPPED_DIR_NAMES = setOf("@Recycle", ".@__thumb", ".streams", ".silly-trash")
     }
+}
+
+/** True when [remoteId] already lives under the `.silly-trash` folder for [root]. */
+internal fun isNasTrashPath(remoteId: String, root: String): Boolean {
+    val trimmed = root.trimEnd('/')
+    val trashRoot = if (trimmed.isEmpty()) "/.silly-trash" else "$trimmed/.silly-trash"
+    return remoteId == trashRoot || remoteId.startsWith("$trashRoot/")
+}
+
+/**
+ * Where [remoteId] lands in the trash: `.silly-trash` under the share root,
+ * preserving the path relative to that root (`/share/Photos/2024/a.jpg`
+ * becomes `/share/Photos/.silly-trash/2024/a.jpg`). With [uniquifier], the
+ * suffix is inserted before the file extension so a second trashing of the
+ * same path does not clobber the first.
+ */
+internal fun nasTrashPath(remoteId: String, root: String, uniquifier: String? = null): String {
+    val trimmed = root.trimEnd('/')
+    val prefix = if (trimmed.isEmpty()) "/" else "$trimmed/"
+    val rel = remoteId.removePrefix(prefix).trimStart('/')
+    val trashRoot = if (trimmed.isEmpty()) "/.silly-trash" else "$trimmed/.silly-trash"
+    if (uniquifier.isNullOrBlank()) return "$trashRoot/$rel"
+    val slash = rel.lastIndexOf('/')
+    val dot = rel.lastIndexOf('.')
+    val stamped = if (dot > slash && dot > 0) {
+        "${rel.substring(0, dot)}-$uniquifier${rel.substring(dot)}"
+    } else {
+        "$rel-$uniquifier"
+    }
+    return "$trashRoot/$stamped"
 }
