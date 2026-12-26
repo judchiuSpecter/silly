@@ -7,10 +7,14 @@ import android.net.Uri
 import android.os.Build
 import android.util.Size
 import androidx.annotation.RequiresApi
+import dev.photohub.shared.model.PhotoEditOptions
+import dev.photohub.shared.model.RenderedImage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okio.Path
 import java.io.File
+import java.io.FileOutputStream
+import kotlin.math.roundToInt
 
 /**
  * Android thumbnail renderer.
@@ -65,6 +69,76 @@ private fun loadFromMediaStore(sourceRef: String, maxEdge: Int): Bitmap? {
     }.getOrNull()
 }
 
+actual suspend fun renderEditedImage(
+    sourceRef: String,
+    target: Path,
+    options: PhotoEditOptions,
+    dateTakenEpochMs: Long,
+): Result<RenderedImage> = withContext(Dispatchers.IO) {
+    runCatching {
+        val staged = materializeLocalFile(sourceRef)
+        try {
+            val bitmap = decodeFullImage(staged.path.toString())
+                ?: error("Could not decode ${File(staged.path.toString()).name}")
+            try {
+                val scaled = if (options.reduceSize) bitmap.resized(options.percent) else bitmap
+                val out = File(target.toString())
+                out.parentFile?.mkdirs()
+                val tmp = File(out.absolutePath + ".tmp")
+                try {
+                    tmp.outputStream().use { scaled.compress(Bitmap.CompressFormat.JPEG, 88, it) }
+                    if (out.exists() && !out.delete()) error("Could not replace ${out.name}")
+                    if (!tmp.renameTo(out)) error("Could not write ${out.name}")
+                } finally {
+                    tmp.delete()
+                    if (scaled !== bitmap) scaled.recycle()
+                }
+                stampJpegDate(target, dateTakenEpochMs)
+                RenderedImage(
+                    width = scaled.width,
+                    height = scaled.height,
+                    sizeBytes = out.length(),
+                    originalWidth = bitmap.width,
+                    originalHeight = bitmap.height,
+                )
+            } finally {
+                bitmap.recycle()
+            }
+        } finally {
+            if (staged.isTemporary) staged.path.toFile().delete()
+        }
+    }
+}
+
+/** Full decode for edits: thumbnails use the preview path, edits need real pixels. */
+private fun decodeFullImage(ref: String): Bitmap? {
+    val file = File(ref)
+    if (HeicDecoder.isHeic(file)) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            decodeWithImageDecoder(file, Int.MAX_VALUE)?.let { return it }
+        }
+        // API 26/27 have no platform HEIF decoder. An explicit edit may pay the
+        // full-grid cost; thumbnails never do.
+        return HeicDecoder.decodeFull(file)?.toBitmap()
+    }
+    return runCatching {
+        val resolver = AndroidPlatform.appContext.contentResolver
+        val uri = Uri.parse(ref)
+        resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
+            ?: BitmapFactory.decodeFile(ref)
+    }.getOrNull()
+}
+
+/** [percent] is linear: 100 keeps both edges, 0 makes the longest edge 1px. */
+private fun Bitmap.resized(percent: Int): Bitmap {
+    val scale = percent.coerceIn(0, 100) / 100f
+    val width = (this.width * scale).roundToInt().coerceAtLeast(1)
+    val height = (this.height * scale).roundToInt().coerceAtLeast(1)
+    if (width == this.width && height == this.height) return this
+    val scaled = Bitmap.createScaledBitmap(this, width, height, true)
+    return scaled
+}
+
 private suspend fun decodeFallback(sourceRef: String, maxEdge: Int): Bitmap? {
     if (sourceRef.startsWith("content://")) {
         val staged = stageContentUri(sourceRef) ?: return decodeSubsampled(sourceRef, maxEdge)
@@ -116,13 +190,15 @@ private fun decodeWithImageDecoder(file: File, maxEdge: Int): Bitmap? = runCatch
     val source = ImageDecoder.createSource(file)
     ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
         decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE)
-        val width = info.size.width
-        val height = info.size.height
-        val ratio = maxEdge.toFloat() / maxOf(width, height)
-        decoder.setTargetSize(
-            (width * ratio).toInt().coerceAtLeast(1),
-            (height * ratio).toInt().coerceAtLeast(1),
-        )
+        if (maxEdge != Int.MAX_VALUE) {
+            val width = info.size.width
+            val height = info.size.height
+            val ratio = maxEdge.toFloat() / maxOf(width, height)
+            decoder.setTargetSize(
+                (width * ratio).toInt().coerceAtLeast(1),
+                (height * ratio).toInt().coerceAtLeast(1),
+            )
+        }
     }
 }.getOrNull()
 

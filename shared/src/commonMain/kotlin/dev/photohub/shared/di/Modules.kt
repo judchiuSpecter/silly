@@ -17,6 +17,7 @@ import dev.photohub.shared.data.MediaIndexer
 import dev.photohub.shared.data.MediaInfoController
 import dev.photohub.shared.data.MediaRepository
 import dev.photohub.shared.data.PhotoActionsController
+import dev.photohub.shared.data.PhotoEditController
 import dev.photohub.shared.data.SettingsStore
 import dev.photohub.shared.data.ThumbnailStore
 import dev.photohub.shared.data.TimelineController
@@ -79,6 +80,7 @@ val sharedModule = module {
         MediaInfoController(get(), ensureOriginal = { item -> images.ensureOriginal(item) })
     }
     single { PhotoActionsController(get(), get()) }
+    single { PhotoEditController(get(), get()) }
     single { AccountsController(get(), get(), get(), get(), get()) }
     single { ArchiveController(get(), get(), get(), get(), get()) }
     single { CameraUploadScanner(get(), get(), get()) }

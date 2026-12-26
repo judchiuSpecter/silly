@@ -22,6 +22,7 @@ import dev.photohub.shared.data.ArchiveController
 import dev.photohub.shared.data.FullscreenImageController
 import dev.photohub.shared.data.MediaInfoController
 import dev.photohub.shared.data.PhotoActionsController
+import dev.photohub.shared.data.PhotoEditController
 import dev.photohub.shared.data.SettingsStore
 import dev.photohub.shared.data.TimelineController
 import dev.photohub.shared.platform.AndroidPlatform
@@ -36,6 +37,7 @@ class MainActivity : ComponentActivity() {
     private val settings: SettingsStore by inject()
     private val fullscreenImages: FullscreenImageController by inject()
     private val photoActions: PhotoActionsController by inject()
+    private val photoEdits: PhotoEditController by inject()
     private val mediaInfo: MediaInfoController by inject()
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -69,6 +71,7 @@ class MainActivity : ComponentActivity() {
                 settings = settings,
                 fullscreenImages = fullscreenImages,
                 photoActions = photoActions,
+                photoEdits = photoEdits,
                 mediaInfo = mediaInfo,
             )
         }
@@ -79,10 +82,11 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
     }
 
-    /** Feeds MediaStore delete-consent results back to the suspended delete call. */
+    /** Feeds MediaStore delete/write-consent results back to the suspended calls. */
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         AndroidPlatform.onDeleteResult(requestCode, resultCode)
+        AndroidPlatform.onWriteResult(requestCode, resultCode)
     }
 
     override fun onNewIntent(intent: Intent) {

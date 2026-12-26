@@ -1,7 +1,9 @@
 package dev.photohub.shared.platform
 
 import app.cash.sqldelight.db.SqlDriver
+import dev.photohub.shared.model.PhotoEditOptions
 import dev.photohub.shared.model.PhotoMetadata
+import dev.photohub.shared.model.RenderedImage
 import dev.photohub.shared.model.SourceConfig
 import dev.photohub.shared.source.MediaSource
 import okio.FileSystem
@@ -79,6 +81,19 @@ expect fun createLocalSource(config: SourceConfig): MediaSource?
  * it rather than failing the whole batch.
  */
 expect suspend fun renderThumbnail(sourceRef: String, target: Path, maxEdge: Int): Boolean
+
+/**
+ * Decodes the full image at [sourceRef], applies [options], and writes a JPEG to
+ * [target]. Unlike [renderThumbnail] this is only called for an explicit edit, so
+ * a full HEIC decode is acceptable here. The original capture time is stamped
+ * into EXIF on the output file. Returns null in [Result] when decoding fails.
+ */
+expect suspend fun renderEditedImage(
+    sourceRef: String,
+    target: Path,
+    options: PhotoEditOptions,
+    dateTakenEpochMs: Long,
+): Result<RenderedImage>
 
 /**
  * How many thumbnails to render at once. Tracks available CPU cores, capped on

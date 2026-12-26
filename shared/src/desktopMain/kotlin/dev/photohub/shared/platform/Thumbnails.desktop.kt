@@ -1,5 +1,7 @@
 package dev.photohub.shared.platform
 
+import dev.photohub.shared.model.PhotoEditOptions
+import dev.photohub.shared.model.RenderedImage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okio.Path
@@ -7,6 +9,7 @@ import java.awt.RenderingHints
 import java.awt.image.BufferedImage
 import java.io.File
 import javax.imageio.ImageIO
+import kotlin.math.roundToInt
 
 /**
  * Desktop thumbnail renderer built on ImageIO.
@@ -50,6 +53,80 @@ actual suspend fun renderThumbnail(
     }.getOrDefault(false)
     if (!ok) tmp.delete()
     ok
+}
+
+actual suspend fun renderEditedImage(
+    sourceRef: String,
+    target: Path,
+    options: PhotoEditOptions,
+    dateTakenEpochMs: Long,
+): Result<RenderedImage> = withContext(Dispatchers.IO) {
+    runCatching {
+        val file = File(sourceRef)
+        if (!file.isFile) error("Edited source is not a file: $sourceRef")
+        val decoded = if (HeicDecoder.isHeic(file)) {
+            HeicDecoder.decodeFull(file)?.toBufferedImage()
+        } else {
+            runCatching { ImageIO.read(file) }.getOrNull()
+        } ?: error("Could not decode ${file.name}")
+
+        val scaled = if (options.reduceSize) decoded.resized(options.percent) else decoded.toRgb()
+        val out = File(target.toString())
+        out.parentFile?.mkdirs()
+        val tmp = File(out.absolutePath + ".tmp")
+        try {
+            val writer = ImageIO.getImageWritersByFormatName("jpg").next()
+                ?: error("No JPEG writer available")
+            val params = writer.defaultWriteParam.apply {
+                if (canWriteCompressed()) {
+                    compressionMode = javax.imageio.ImageWriteParam.MODE_EXPLICIT
+                    compressionQuality = 0.88f
+                }
+            }
+            tmp.outputStream().use { output ->
+                ImageIO.createImageOutputStream(output).use { imageOutput ->
+                    writer.output = imageOutput
+                    try {
+                        writer.write(null, javax.imageio.IIOImage(scaled, null, null), params)
+                        imageOutput.flush()
+                    } finally {
+                        writer.dispose()
+                    }
+                }
+            }
+            if (out.exists() && !out.delete()) error("Could not replace ${out.name}")
+            if (!tmp.renameTo(out)) error("Could not write ${out.name}")
+        } finally {
+            tmp.delete()
+        }
+        stampJpegDate(target, dateTakenEpochMs)
+        RenderedImage(
+            width = scaled.width,
+            height = scaled.height,
+            sizeBytes = out.length(),
+            originalWidth = decoded.width,
+            originalHeight = decoded.height,
+        )
+    }
+}
+
+/** [percent] is linear: 100 keeps both edges, 0 makes the longest edge 1px. */
+private fun BufferedImage.resized(percent: Int): BufferedImage {
+    val scale = percent.coerceIn(0, 100) / 100f
+    val width = (this.width * scale).roundToInt().coerceAtLeast(1)
+    val height = (this.height * scale).roundToInt().coerceAtLeast(1)
+    if (width == this.width && height == this.height) return toRgb()
+    return BufferedImage(width, height, BufferedImage.TYPE_INT_RGB).apply {
+        createGraphics().run {
+            setRenderingHint(
+                RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_BICUBIC,
+            )
+            setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY)
+            drawImage(this@resized, 0, 0, width, height, null)
+            dispose()
+        }
+    }
 }
 
 /** Decodes [file] at the smallest power-of-two subsampling that still covers [maxEdge]. */

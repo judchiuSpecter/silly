@@ -1,5 +1,6 @@
 package dev.photohub.shared.source.nas
 
+import dev.photohub.shared.model.EditedMedia
 import dev.photohub.shared.model.RemoteMedia
 import dev.photohub.shared.model.SourceConfig
 import dev.photohub.shared.platform.fileSystem
@@ -22,6 +23,7 @@ import net.schmizz.sshj.SSHClient
 import net.schmizz.sshj.transport.verification.PromiscuousVerifier
 import net.schmizz.sshj.xfer.FileSystemFile
 import okio.Path
+import okio.Path.Companion.toPath
 import java.io.File
 import java.util.UUID
 
@@ -58,6 +60,7 @@ class NasMediaSource(
     /** Writable only for explicit Archive actions, never for camera uploads. */
     override val canUpload: Boolean get() = true
     override val canDelete: Boolean get() = true
+    override val canEdit: Boolean get() = true
 
     override suspend fun list(cursor: String?): Result<MediaPage> = withContext(Dispatchers.IO) {
         runCatching {
@@ -232,6 +235,64 @@ class NasMediaSource(
             }
         }
     }
+
+    /**
+     * Replaces a listed NAS photo with its edited JPEG. The filename may change
+     * (HEIC -> JPEG), so only the last path segment is swapped; the verified
+     * upload and mtime preservation happen in [NasArchiveWriter].
+     */
+    override suspend fun replaceEdited(
+        item: RemoteMedia,
+        edited: EditedMedia,
+        onProgress: (Float) -> Unit,
+    ): Result<RemoteMedia> = withContext(Dispatchers.IO) {
+        runCatching {
+            val oldRemotePath = item.remoteId
+            val slash = oldRemotePath.lastIndexOf('/')
+            require(slash >= 0) { "NAS remote path has no folder: $oldRemotePath" }
+            val newRemotePath = oldRemotePath.substring(0, slash + 1) + safeEditName(edited.displayName)
+            requireInShare(oldRemotePath, "edit")
+            requireInShare(newRemotePath, "edit")
+
+            writer.replaceVerified(
+                edited.localPath.toPath(),
+                oldRemotePath,
+                newRemotePath,
+                edited.dateTakenEpochMs,
+            ).getOrThrow()
+            onProgress(1f)
+
+            RemoteMedia(
+                remoteId = newRemotePath,
+                displayName = edited.displayName,
+                mimeType = edited.mimeType,
+                isVideo = false,
+                sizeBytes = edited.sizeBytes,
+                dateTakenEpochMs = edited.dateTakenEpochMs,
+                width = edited.width,
+                height = edited.height,
+                thumbnailUrl = null,
+                contentHash = edited.contentHash,
+            )
+        }
+    }
+
+    private fun requireInShare(remotePath: String, action: String) {
+        val root = settings.remotePath.ifBlank { "/" }.trimEnd('/')
+        val prefix = if (root.isEmpty() || root == "/") "/" else "$root/"
+        require(remotePath.startsWith(prefix)) {
+            "Refusing to $action a NAS file outside the configured folder"
+        }
+        require(remotePath.split('/').none { it == "." || it == ".." }) {
+            "Refusing to $action a NAS file with a traversal path"
+        }
+    }
+
+    /** Keeps remote filenames on the share, never in a parent or system folder. */
+    private fun safeEditName(name: String): String =
+        name.map { c ->
+            if (c.isLetterOrDigit() || c in ".-_ ") c else '_'
+        }.joinToString("").ifBlank { "photo" }
 
     private fun remotePathInShare(folder: String, name: String): String {
         val root = settings.remotePath.ifBlank { "/" }.trimEnd('/')

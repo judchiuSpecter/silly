@@ -7,6 +7,7 @@ import io.ktor.client.call.body
 import io.ktor.client.request.delete
 import io.ktor.client.request.get
 import io.ktor.client.request.header
+import io.ktor.client.request.patch
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.HttpResponse
@@ -15,9 +16,18 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
 import io.ktor.http.isSuccess
+import kotlinx.datetime.Instant
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+
+/**
+ * App property holding the real capture time, in epoch milliseconds.
+ *
+ * Drive's own `createdTime` is the upload time and cannot be rewritten, so an
+ * in-place edit has to carry the date in metadata that survives the PATCH.
+ */
+internal const val PHOTOHUB_DATE_TAKEN = "photohubDateTaken"
 
 /** A file as returned by the Drive v3 API. */
 @Serializable
@@ -31,6 +41,10 @@ data class DriveFile(
     val modifiedTime: String? = null,
     val thumbnailLink: String? = null,
     val md5Checksum: String? = null,
+    /** App-owned metadata; keeps the capture date when Drive's timestamps do not. */
+    val appProperties: Map<String, String>? = null,
+    /** Parent folder ids, used to recreate a verified replacement in the same folder. */
+    val parents: List<String>? = null,
     val imageMediaMetadata: ImageMeta? = null,
     val videoMediaMetadata: VideoMeta? = null,
     val trashed: Boolean = false,
@@ -113,7 +127,7 @@ class DriveApi(
      */
     private val fileFields =
         "id,name,mimeType,size,createdTime,modifiedTime,thumbnailLink," +
-            "md5Checksum,trashed,imageMediaMetadata(width,height,time)," +
+            "md5Checksum,trashed,appProperties,parents,imageMediaMetadata(width,height,time)," +
             "videoMediaMetadata(width,height,durationMillis)"
 
     /**
@@ -225,6 +239,14 @@ class DriveApi(
         return parent ?: "root"
     }
 
+    /** Reads one file's metadata, including parents and PhotoHub date properties. */
+    suspend fun getFile(fileId: String): DriveFile {
+        val url = "$baseUrl/files/${
+            fileId.urlEncode()
+        }?fields=${fileFields.urlEncode()}&supportsAllDrives=true"
+        return json.decodeFromString(authorizedGet(url).requireSuccess("read file metadata"))
+    }
+
     /** Streams a file's bytes. Used for thumbnails and originals. */
     suspend fun download(fileId: String): HttpResponse =
         http.get("$baseUrl/files/$fileId?alt=media&supportsAllDrives=true") {
@@ -253,13 +275,29 @@ class DriveApi(
         name: String,
         parentFolderId: String,
         mimeType: String,
+        dateTakenEpochMs: Long? = null,
     ): String {
         val metadata = buildJsonObjectString(
-            "name" to name,
-            "mimeType" to mimeType,
+            *buildList {
+                add("name" to name)
+                add("mimeType" to mimeType)
+                dateTakenEpochMs?.let { date ->
+                    val stamp = Instant.fromEpochMilliseconds(date).toString()
+                    add("createdTime" to stamp)
+                    add("modifiedTime" to stamp)
+                }
+            }.toTypedArray(),
             parentsKey = parentFolderId,
+            appProperties = dateTakenEpochMs?.let {
+                mapOf(PHOTOHUB_DATE_TAKEN to it.toString())
+            },
         )
-        val response = http.post("$uploadUrl/files?uploadType=resumable&supportsAllDrives=true") {
+        val fields = "id,name,mimeType,size,createdTime,modifiedTime,thumbnailLink," +
+            "appProperties,parents,imageMediaMetadata(width,height,time)"
+        val response = http.post(
+            "$uploadUrl/files?uploadType=resumable&supportsAllDrives=true" +
+                "&fields=${fields.urlEncode()}",
+        ) {
             header("Authorization", "Bearer ${tokens.accessToken()}")
             contentType(ContentType.Application.Json)
             setBody(metadata)
@@ -271,6 +309,46 @@ class DriveApi(
             ?: throw DriveApiException(
                 response.status.value,
                 "Drive did not return a resumable session URL",
+                retryable = true,
+            )
+    }
+
+    /**
+     * Starts a resumable *in-place* update of an existing file and returns the
+     * session URL to send the replacement bytes to.
+     *
+     * No `parents` are sent: a PATCH with the upload endpoint replaces the
+     * content of [fileId] itself, so the file keeps its id and its place in the
+     * folder tree. Drive's `createdTime` is the original upload time and is not
+     * writable, so the capture date travels in `appProperties` (and in the
+     * writable `modifiedTime` for a sane value in Drive's own UI).
+     */
+    suspend fun startResumableUpdate(
+        fileId: String,
+        name: String,
+        mimeType: String,
+        dateTakenEpochMs: Long,
+    ): String {
+        val metadata = buildJsonObjectString(
+            "name" to name,
+            "mimeType" to mimeType,
+            "modifiedTime" to Instant.fromEpochMilliseconds(dateTakenEpochMs).toString(),
+            appProperties = mapOf(PHOTOHUB_DATE_TAKEN to dateTakenEpochMs.toString()),
+        )
+        val response = http.patch(
+            "$uploadUrl/files/${fileId.urlEncode()}?uploadType=resumable&supportsAllDrives=true",
+        ) {
+            header("Authorization", "Bearer ${tokens.accessToken()}")
+            contentType(ContentType.Application.Json)
+            setBody(metadata)
+        }
+        if (!response.status.isSuccess()) {
+            response.requireSuccess("start update")
+        }
+        return response.headers["Location"]
+            ?: throw DriveApiException(
+                response.status.value,
+                "Drive did not return a resumable update session URL",
                 retryable = true,
             )
     }
@@ -318,10 +396,15 @@ class DriveApi(
      */
     private fun buildJsonObjectString(
         vararg fields: Pair<String, String>,
-        parentsKey: String?,
+        parentsKey: String? = null,
+        appProperties: Map<String, String>? = null,
     ): String {
         val parts = fields.map { (k, v) -> "\"$k\":\"${v.jsonEscape()}\"" }.toMutableList()
         parentsKey?.let { parts += "\"parents\":[\"${it.jsonEscape()}\"]" }
+        appProperties?.let { properties ->
+            val entries = properties.map { (k, v) -> "\"${k.jsonEscape()}\":\"${v.jsonEscape()}\"" }
+            parts += "\"appProperties\":{${entries.joinToString(",")}}"
+        }
         return "{${parts.joinToString(",")}}"
     }
 

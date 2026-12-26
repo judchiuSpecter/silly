@@ -78,4 +78,21 @@ object HeicDecoder {
             Rgba(width, height, bytes)
         }
     }.getOrNull()
+
+    /**
+     * Expands the full-resolution HEIF grid. This is deliberately not used for
+     * thumbnails: it costs seconds and hundreds of megabytes per image. An
+     * explicit Edit is the one place where that cost buys the real output pixels.
+     */
+    fun decodeFull(file: File): Rgba? = runCatching {
+        IOFileStream(file, IOMode.READ).use { stream ->
+            val image = HeicImage.load(stream)
+            val full = image.defaultFrame
+            val bytes = full.getByteArray(PixelFormat.Rgba32) ?: return null
+            val width = full.width.toInt()
+            val height = full.height.toInt()
+            if (bytes.size < width * height * 4) return null
+            Rgba(width, height, bytes)
+        }
+    }.getOrNull()
 }

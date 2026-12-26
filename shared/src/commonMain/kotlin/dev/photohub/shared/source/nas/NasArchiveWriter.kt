@@ -6,6 +6,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import net.schmizz.sshj.SSHClient
+import net.schmizz.sshj.sftp.FileAttributes
 import net.schmizz.sshj.sftp.SFTPClient
 import net.schmizz.sshj.transport.verification.PromiscuousVerifier
 import net.schmizz.sshj.xfer.FileSystemFile
@@ -78,6 +79,92 @@ internal class NasArchiveWriter(
                 }
             }
         }
+
+    /**
+     * Replaces one archive file with a verified edit, keeping its capture date.
+     *
+     * The new bytes live at a hidden sibling path until they have been read back
+     * from the NAS and hashed. Only then is the old file removed and the temp
+     * file renamed into place, so a failed transfer never destroys the original.
+     */
+    suspend fun replaceVerified(
+        local: Path,
+        oldRemotePath: String,
+        newRemotePath: String,
+        dateTakenEpochMs: Long,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            requireInShare(oldRemotePath)
+            requireInShare(newRemotePath)
+            val expectedHash = sha256OfFile(local.toString())
+                ?: error("Could not hash the edited image")
+            val parent = newRemotePath.substringBeforeLast('/', "/").ifBlank { "/" }
+            val tempPath = "$parent/.${newRemotePath.substringAfterLast('/')}.part-${UUID.randomUUID()}"
+
+            withClient { sftp ->
+                sftp.mkdirs(parent)
+                var tempExists = false
+                try {
+                    sftp.put(FileSystemFile(File(local.toString())), tempPath)
+                    tempExists = true
+
+                    // Re-read from the NAS: a truncated SFTP write must never
+                    // authorize deleting the original bytes.
+                    val verifyDir = File(cacheDir.toString()).also { it.mkdirs() }
+                    val verify = File.createTempFile("nas-verify-", ".bin", verifyDir)
+                    try {
+                        sftp.get(tempPath, FileSystemFile(verify))
+                        val actualHash = sha256OfFile(verify.absolutePath)
+                        if (actualHash != expectedHash) {
+                            error("NAS checksum mismatch for ${local.name}")
+                        }
+                    } finally {
+                        verify.delete()
+                    }
+
+                    // File Station lists epochmt as mtime seconds * 1000, so the
+                    // edited copy stays in its original place in the timeline.
+                    // Zero/absent capture dates must not be written as 1970.
+                    val seconds = dateTakenEpochMs / 1000
+                    if (seconds > 0) {
+                        sftp.setattr(
+                            tempPath,
+                            FileAttributes.Builder().withAtimeMtime(seconds, seconds).build(),
+                        )
+                    }
+
+                    // A renamed edit must never overwrite an unrelated file
+                    // that happens to have the target name.
+                    if (newRemotePath != oldRemotePath &&
+                        runCatching { sftp.stat(newRemotePath) }.getOrNull() != null
+                    ) {
+                        error("An archive file already exists at $newRemotePath")
+                    }
+
+                    // Verification is complete: the original may now go. Keep
+                    // this after setattr too, so a failed mtime write leaves the
+                    // original intact.
+                    sftp.rm(oldRemotePath)
+                    sftp.rename(tempPath, newRemotePath)
+                    tempExists = false // rename consumed the temp file
+                } finally {
+                    if (tempExists) runCatching { sftp.rm(tempPath) }
+                }
+            }
+        }
+    }
+
+    /** Mirrors the share-root checks used by NasMediaSource for delete/uploads. */
+    private fun requireInShare(remotePath: String) {
+        val root = settings.remotePath.ifBlank { "/" }.trimEnd('/')
+        val prefix = if (root.isEmpty() || root == "/") "/" else "$root/"
+        require(remotePath.startsWith(prefix)) {
+            "Refusing to replace a NAS file outside the configured folder"
+        }
+        require(remotePath.split('/').none { it == "." || it == ".." }) {
+            "Refusing to replace a NAS file with a traversal path"
+        }
+    }
 
     private suspend fun <T> withClient(block: suspend (SFTPClient) -> T): T {
         val password = credentials() ?: error("Not connected to the NAS.")

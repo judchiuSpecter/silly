@@ -31,6 +31,7 @@ import dev.photohub.shared.data.FullscreenImageController
 import dev.photohub.shared.data.MediaInfo
 import dev.photohub.shared.data.MediaInfoController
 import dev.photohub.shared.data.PhotoActionsController
+import dev.photohub.shared.data.PhotoEditController
 import dev.photohub.shared.data.SettingsStore
 import dev.photohub.shared.data.TimelineController
 import dev.photohub.shared.db.MediaItem
@@ -38,6 +39,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 
 /** The two screens PhotoHub has. Kept as an enum — a nav library would be overkill. */
 private enum class Screen { TIMELINE, ACCOUNTS }
+
+/** Items waiting in the Edit dialog, with an exact original ref when available. */
+private data class PendingEdit(
+    val items: List<MediaItem>,
+    val sourceRefs: Map<String, String> = emptyMap(),
+)
 
 /**
  * Root composable shared by Android and desktop.
@@ -59,6 +66,7 @@ fun App(
     settings: SettingsStore = SettingsStore(),
     fullscreenImages: FullscreenImageController? = null,
     photoActions: PhotoActionsController? = null,
+    photoEdits: PhotoEditController? = null,
     mediaInfo: MediaInfoController? = null,
 ) {
     val state by controller.state.collectAsState()
@@ -67,6 +75,10 @@ fun App(
 
     val noActions = remember { MutableStateFlow(PhotoActionsController.State()) }
     val actionState by (photoActions?.state ?: noActions).collectAsState()
+
+    val noEdits = remember { MutableStateFlow(PhotoEditController.State()) }
+    val editState by (photoEdits?.state ?: noEdits).collectAsState()
+    val busy = actionState.running || editState.running
 
     val noAccounts = remember { MutableStateFlow(AccountsController.State()) }
     val accountState by (accounts?.state ?: noAccounts).collectAsState()
@@ -87,6 +99,17 @@ fun App(
     val hasAnyMoveDestination = accountState.sources.any {
         it.canReceiveMoves && it.state == AccountsController.LinkState.LINKED
     }
+    val editableSourceIds = remember(accountState.sources) {
+        accountState.sources
+            .filter { it.canEdit && it.state == AccountsController.LinkState.LINKED }
+            .map { it.id }
+            .toSet()
+    }
+
+    fun canEditItems(items: List<MediaItem>): Boolean =
+        photoEdits != null && items.isNotEmpty() && items.all {
+            it.sourceId in editableSourceIds && it.isVideo == 0L && it.mimeType.startsWith("image/")
+        }
 
     // Visible remote cells fetch only their own thumbnail; republishing the
     // cached page is enough to swap the placeholder for the real image.
@@ -114,6 +137,8 @@ fun App(
     /** Items waiting for the user to pick a Move destination. */
     var pendingMove by remember { mutableStateOf<List<MediaItem>?>(null) }
     var showNoMoveDestination by remember { mutableStateOf(false) }
+    /** Items waiting in the Edit dialog, with the viewer's original ref if any. */
+    var pendingEdit by remember { mutableStateOf<PendingEdit?>(null) }
     /** Item whose info panel is open, from either the grid or the viewer. */
     var infoItem by remember { mutableStateOf<MediaItem?>(null) }
     var infoPanelState by remember { mutableStateOf(MediaInfoPanelState()) }
@@ -187,6 +212,22 @@ fun App(
         actions.requestMove(items, destinationId) { finishAction() }
     }
 
+    fun requestEdit(items: List<MediaItem>, sourceRefs: Map<String, String> = emptyMap()) {
+        if (!canEditItems(items)) return
+        photoEdits?.clearEstimate()
+        pendingEdit = PendingEdit(items, sourceRefs)
+    }
+
+    fun performEdit(
+        items: List<MediaItem>,
+        options: dev.photohub.shared.model.PhotoEditOptions,
+        sourceRefs: Map<String, String>,
+    ) {
+        val edits = photoEdits ?: return
+        pendingEdit = null
+        edits.requestEdit(items, options, sourceRefs) { finishAction() }
+    }
+
     PhotoHubTheme(mode = prefs.themeMode) {
         Scaffold(
             topBar = {
@@ -220,7 +261,7 @@ fun App(
                                 IconButton(onClick = { showSearch = true }) {
                                     Text("\uD83D\uDD0D")
                                 }
-                                if (state.isRefreshing || actionState.running) {
+                                if (state.isRefreshing || busy) {
                                     CircularProgressIndicator(
                                         modifier = Modifier.padding(end = 16.dp).size(24.dp),
                                     )
@@ -253,7 +294,7 @@ fun App(
                                     modifier = Modifier.fillMaxWidth().padding(8.dp),
                                 )
                             }
-                            actionState.message?.let { message ->
+                            listOfNotNull(actionState.message, editState.message).forEach { message ->
                                 Text(
                                     text = message,
                                     style = MaterialTheme.typography.bodySmall,
@@ -271,9 +312,13 @@ fun App(
                                     onItemClick = { selectedItem = it },
                                     onDeleteSelected = { requestDelete(it) },
                                     onMoveSelected = { requestMove(it) },
+                                    onEditSelected = { requestEdit(it) },
                                     sourceNames = sourceNames,
                                     canMove = hasAnyMoveDestination,
-                                    busy = actionState.running,
+                                    canEdit = canEditItems(
+                                        results.filter { item -> item.id in selectedIds },
+                                    ),
+                                    busy = busy,
                                     showDateHeaders = false,
                                     forceSelectionMode = true,
                                     onCancel = { exitSearchResults() },
@@ -289,9 +334,13 @@ fun App(
                                     onItemClick = { selectedItem = it },
                                     onDeleteSelected = { requestDelete(it) },
                                     onMoveSelected = { requestMove(it) },
+                                    onEditSelected = { requestEdit(it) },
                                     sourceNames = sourceNames,
                                     canMove = hasAnyMoveDestination,
-                                    busy = actionState.running,
+                                    canEdit = canEditItems(
+                                        visibleItems.filter { item -> item.id in selectedIds },
+                                    ),
+                                    busy = busy,
                                     onEnsureThumbnail = ensureVisibleThumbnail,
                                 )
                             }
@@ -346,9 +395,39 @@ fun App(
                         },
                         onDelete = { requestDelete(listOf(current)) },
                         onMove = { requestMove(listOf(current)) },
+                        onEdit = { ref ->
+                            requestEdit(
+                                listOf(current),
+                                ref?.let { mapOf(current.id to it) } ?: emptyMap(),
+                            )
+                        },
                         onInfo = { infoItem = current },
                         canMove = hasAnyMoveDestination,
-                        busy = actionState.running,
+                        canEdit = canEditItems(listOf(current)),
+                        busy = busy,
+                    )
+                }
+
+                pendingEdit?.let { edit ->
+                    EditPhotoDialog(
+                        count = edit.items.size,
+                        state = editState,
+                        onDismiss = {
+                            pendingEdit = null
+                            photoEdits?.clearEstimate()
+                        },
+                        onOptionsChange = { options ->
+                            edit.items.firstOrNull()?.let { first ->
+                                photoEdits?.requestEstimate(
+                                    first,
+                                    options,
+                                    edit.sourceRefs[first.id],
+                                )
+                            }
+                        },
+                        onApply = { options ->
+                            performEdit(edit.items, options, edit.sourceRefs)
+                        },
                     )
                 }
 

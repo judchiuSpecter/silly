@@ -66,8 +66,10 @@ fun TimelineScreen(
     onItemClick: (MediaItem) -> Unit = {},
     onDeleteSelected: (List<MediaItem>) -> Unit = {},
     onMoveSelected: (List<MediaItem>) -> Unit = {},
+    onEditSelected: (List<MediaItem>) -> Unit = {},
     sourceNames: Map<String, String> = emptyMap(),
     canMove: Boolean = false,
+    canEdit: Boolean = false,
     busy: Boolean = false,
     /** Search results reuse this grid but drop the day headers and rail. */
     showDateHeaders: Boolean = true,
@@ -222,6 +224,10 @@ fun TimelineScreen(
                         onClick = cancelSelection,
                         enabled = !busy,
                     ) { Text("Cancel") }
+                    TextButton(
+                        onClick = { onEditSelected(selectedItems) },
+                        enabled = !busy && canEdit && selectedItems.isNotEmpty(),
+                    ) { Text("Edit") }
                     Button(
                         onClick = { onMoveSelected(selectedItems) },
                         enabled = !busy && canMove && selectedItems.isNotEmpty(),

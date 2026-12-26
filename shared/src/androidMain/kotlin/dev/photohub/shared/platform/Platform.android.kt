@@ -38,7 +38,7 @@ object AndroidPlatform {
         appContext = context.applicationContext
     }
 
-    /** The foreground activity, needed for MediaStore's delete-consent dialog. */
+    /** The foreground activity, needed for MediaStore's delete/write-consent dialogs. */
     fun attachActivity(activity: Activity) {
         activityRef = java.lang.ref.WeakReference(activity)
     }
@@ -49,8 +49,11 @@ object AndroidPlatform {
 
     val currentActivity: Activity? get() = activityRef?.get()
 
-    private var nextDeleteRequestCode = 1000
+    // One counter for both consent dialogs keeps their request codes distinct;
+    // each result is routed to the map that registered it.
+    private var nextRequestCode = 1000
     private val deleteRequests = mutableMapOf<Int, CompletableDeferred<Boolean>>()
+    private val writeRequests = mutableMapOf<Int, CompletableDeferred<Boolean>>()
 
     /**
      * Deletes MediaStore items, asking the user through Android's own consent
@@ -65,7 +68,7 @@ object AndroidPlatform {
         }
 
         val sender = MediaStore.createDeleteRequest(activity.contentResolver, uris)
-        val code = nextDeleteRequestCode++
+        val code = nextRequestCode++
         val deferred = CompletableDeferred<Boolean>()
         deleteRequests[code] = deferred
         try {
@@ -84,6 +87,50 @@ object AndroidPlatform {
     /** Called by MainActivity.onActivityResult; returns true when we handled it. */
     fun onDeleteResult(requestCode: Int, resultCode: Int): Boolean {
         val deferred = deleteRequests.remove(requestCode) ?: return false
+        deferred.complete(resultCode == Activity.RESULT_OK)
+        return true
+    }
+
+    /**
+     * Grants write access to [uris], using Android's consent dialog on API 29+.
+     * Older versions have no write-request API, so the caller writes through the
+     * ContentResolver directly; opening the stream here confirms that is allowed.
+     */
+    suspend fun requestMediaWrite(uris: List<Uri>): Result<Unit> {
+        val activity = currentActivity
+            ?: return Result.failure(IllegalStateException("PhotoHub is not in the foreground"))
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            return runCatching {
+                uris.forEach { uri ->
+                    // "rw" checks write access without truncating the photo;
+                    // the caller opens the stream again to write the new bytes.
+                    val output = activity.contentResolver.openOutputStream(uri, "rw")
+                        ?: error("Cannot write $uri")
+                    output.close()
+                }
+            }
+        }
+
+        val sender = MediaStore.createWriteRequest(activity.contentResolver, uris)
+        val code = nextRequestCode++
+        val deferred = CompletableDeferred<Boolean>()
+        writeRequests[code] = deferred
+        try {
+            activity.startIntentSenderForResult(sender.intentSender, code, null, 0, 0, 0)
+        } catch (t: Throwable) {
+            writeRequests.remove(code)
+            return Result.failure(t)
+        }
+        return if (deferred.await()) {
+            Result.success(Unit)
+        } else {
+            Result.failure(IllegalStateException("Write was cancelled"))
+        }
+    }
+
+    /** Called by MainActivity.onActivityResult; returns true when we handled it. */
+    fun onWriteResult(requestCode: Int, resultCode: Int): Boolean {
+        val deferred = writeRequests.remove(requestCode) ?: return false
         deferred.complete(resultCode == Activity.RESULT_OK)
         return true
     }

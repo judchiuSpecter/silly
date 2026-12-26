@@ -1,8 +1,11 @@
 package dev.photohub.shared.source.drive
 
+import dev.photohub.shared.model.EditedMedia
 import dev.photohub.shared.model.RemoteMedia
 import dev.photohub.shared.model.SourceConfig
+import dev.photohub.shared.platform.cacheDir
 import dev.photohub.shared.platform.fileSystem
+import dev.photohub.shared.platform.sha256OfFile
 import dev.photohub.shared.source.MediaPage
 import dev.photohub.shared.source.MediaSource
 import dev.photohub.shared.source.MediaTypes
@@ -13,6 +16,7 @@ import io.ktor.utils.io.readAvailable
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import okio.Path
+import java.util.UUID
 
 /**
  * Persisted settings for a Drive source.
@@ -53,6 +57,7 @@ class GoogleDriveSource(
 
     override val canUpload: Boolean get() = true
     override val canDelete: Boolean get() = true
+    override val canEdit: Boolean get() = true
 
     override suspend fun list(cursor: String?): Result<MediaPage> = runCatching {
         // Deliberately unscoped by folder. Drive's `'<id>' in parents` matches
@@ -130,6 +135,74 @@ class GoogleDriveSource(
     }
 
     /**
+     * Replaces [item] with a verified new Drive file in the same folder.
+     *
+     * A new file is used rather than an in-place PATCH for two reasons: a
+     * filename change must produce a new remote id for the index, and the old
+     * bytes stay available until the replacement has been downloaded and hashed.
+     * Drive exposes MD5 but not SHA-256, so verification is done locally.
+     */
+    override suspend fun replaceEdited(
+        item: RemoteMedia,
+        edited: EditedMedia,
+        onProgress: (Float) -> Unit,
+    ): Result<RemoteMedia> = runCatching {
+        val uploader = uploader ?: error("Drive edits are unavailable for ${config.id}")
+        val original = api.getFile(item.remoteId)
+        val parent = original.parents?.firstOrNull() ?: "root"
+        val created = uploader.uploadReplacement(
+            local = edited.localPath,
+            parentFolderId = parent,
+            name = edited.displayName,
+            mimeType = edited.mimeType,
+            dateTakenEpochMs = edited.dateTakenEpochMs,
+            onProgress = onProgress,
+        )
+
+        val verifyDir = cacheDir / "edit-verify"
+        val verifyFile = verifyDir / "${UUID.randomUUID()}-${item.remoteId}.bin"
+        fileSystem.createDirectories(verifyDir)
+        try {
+            val response = api.download(created.id)
+            if (!response.status.isSuccess()) {
+                throw DriveApiException(
+                    response.status.value,
+                    "Edit verification download failed (${response.status.value})",
+                    retryable = response.status.value >= 500 || response.status.value == 429,
+                )
+            }
+            writeChannel(response.bodyAsChannel(), verifyFile) { }
+            val expectedHash = edited.contentHash ?: sha256OfFile(edited.localPath)
+            val actualHash = sha256OfFile(verifyFile.toString())
+            if (expectedHash == null || actualHash == null ||
+                !actualHash.equals(expectedHash, ignoreCase = true)
+            ) {
+                error("Edited copy of ${edited.displayName} failed verification")
+            }
+        } finally {
+            runCatching { fileSystem.delete(verifyFile) }
+        }
+
+        // The replacement is complete and verified; only now is the original
+        // removed. If that fails, remove the replacement so Drive is left with
+        // exactly one usable copy and PhotoHub keeps indexing the old row.
+        runCatching { api.delete(item.remoteId) }
+            .onFailure { runCatching { api.delete(created.id) } }
+            .getOrThrow()
+        onProgress(1f)
+
+        // Drive's response supplies the authoritative id/name/mime/size. The
+        // dimensions and date come from the edit itself: the JPEG has our EXIF
+        // stamp, and contentHash is our own SHA-256, not Drive's MD5.
+        created.toRemoteMedia().copy(
+            width = edited.width,
+            height = edited.height,
+            dateTakenEpochMs = edited.dateTakenEpochMs,
+            contentHash = edited.contentHash,
+        )
+    }
+
+    /**
      * Streams [channel] to [target] via a temp file.
      *
      * Downloads are written to `.part` and renamed on completion so an
@@ -171,13 +244,13 @@ class GoogleDriveSource(
             mimeType = mimeType,
             isVideo = isVideo,
             sizeBytes = size?.toLongOrNull() ?: 0L,
-            // EXIF capture time first; then the WhatsApp-filename date, for
-            // files (nearly all WhatsApp media) that have no EXIF at all.
-            // createdTime/modifiedTime are when it was *uploaded*, which for
-            // a migrated library is wrong by years — and, for a batch of old
-            // WhatsApp photos uploaded together, wrong by the *same* amount
-            // for all of them, piling them onto one day in the timeline.
-            dateTakenEpochMs = parseRfc3339(imageMediaMetadata?.time)
+            // An in-place edit carries the original capture date in appProperties,
+            // because the new bytes may have no EXIF at all and Drive's
+            // createdTime is the upload time. Then EXIF, then the WhatsApp
+            // filename date; createdTime/modifiedTime are last-resort fallbacks
+            // that can be years off for a migrated library.
+            dateTakenEpochMs = appProperties?.get(PHOTOHUB_DATE_TAKEN)?.toLongOrNull()
+                ?: parseRfc3339(imageMediaMetadata?.time)
                 ?: parseWhatsAppFileName(name)
                 ?: parseRfc3339(createdTime)
                 ?: parseRfc3339(modifiedTime)

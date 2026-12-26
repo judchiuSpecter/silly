@@ -60,6 +60,8 @@ class AccountsController(
         val isUploadTarget: Boolean = false,
         /** Whether this source can receive a Move chosen at action time. */
         val canReceiveMoves: Boolean = false,
+        /** Whether an image from this source can be overwritten by Edit. */
+        val canEdit: Boolean = false,
         /** False after Disconnect: credentials are kept but syncing is paused. */
         val enabled: Boolean = true,
         /** Whether this source's items are shown in the timeline. */
@@ -491,6 +493,7 @@ class AccountsController(
                 canUpload = source.type == SourceType.GOOGLE_DRIVE || source.type == SourceType.MEGA,
                 isUploadTarget = source.isUploadTarget,
                 canReceiveMoves = source.enabled && source.type in MOVE_DESTINATION_TYPES,
+                canEdit = source.enabled && source.type in EDITABLE_TYPES,
                 enabled = source.enabled,
                 showInTimeline = source.showInTimeline,
                 quota = quotas[source.id],
@@ -517,6 +520,7 @@ class AccountsController(
                         else -> LinkState.NOT_LINKED
                     },
                     canUpload = type != SourceType.NAS_ARCHIVE,
+                    canEdit = type in EDITABLE_TYPES,
                     enabled = false,
                     quota = quotas[id],
                     error = error,
@@ -540,6 +544,15 @@ class AccountsController(
         /** Sources with a write implementation, offered as per-move destinations. */
         private val MOVE_DESTINATION_TYPES =
             setOf(SourceType.GOOGLE_DRIVE, SourceType.MEGA, SourceType.NAS_ARCHIVE)
+
+        /** Sources with an in-place Edit implementation; videos remain excluded. */
+        private val EDITABLE_TYPES =
+            setOf(
+                SourceType.LOCAL,
+                SourceType.GOOGLE_DRIVE,
+                SourceType.MEGA,
+                SourceType.NAS_ARCHIVE,
+            )
 
         /**
          * Instance ids must be unique per account. The legacy single-account id is

@@ -1,5 +1,6 @@
 package dev.photohub.shared.source
 
+import dev.photohub.shared.model.EditedMedia
 import dev.photohub.shared.model.RemoteMedia
 import dev.photohub.shared.model.SourceConfig
 import okio.Path
@@ -71,4 +72,24 @@ interface MediaSource {
 
     suspend fun delete(item: RemoteMedia): Result<Unit> =
         Result.failure(UnsupportedOperationException("Source does not support delete"))
+
+    /**
+     * Whether this source can overwrite an image in place with an edited copy.
+     * Videos are never editable; sources set this only when they can preserve the
+     * original capture date and verify the replacement before removing old bytes.
+     */
+    val canEdit: Boolean get() = false
+
+    /**
+     * Replaces [item] with [edited]. Implementations must keep the capture time
+     * in [EditedMedia.dateTakenEpochMs], verify the new bytes, and only then
+     * discard the old copy. The returned [RemoteMedia] is what the index stores,
+     * so a changed id/name/mime/size must be reflected there.
+     */
+    suspend fun replaceEdited(
+        item: RemoteMedia,
+        edited: EditedMedia,
+        onProgress: (Float) -> Unit = {},
+    ): Result<RemoteMedia> =
+        Result.failure(UnsupportedOperationException("Source does not support editing"))
 }
