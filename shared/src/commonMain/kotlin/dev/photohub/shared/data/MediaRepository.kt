@@ -3,6 +3,7 @@ package dev.photohub.shared.data
 import dev.photohub.shared.db.PhotoHubDatabase
 import dev.photohub.shared.db.upsert
 import dev.photohub.shared.model.LocalSourceConfig
+import dev.photohub.shared.model.RemoteMedia
 import dev.photohub.shared.model.SourceConfig
 import dev.photohub.shared.model.SourceType
 import dev.photohub.shared.db.MediaItem as DbMediaItem
@@ -57,12 +58,58 @@ class MediaRepository(private val db: PhotoHubDatabase) {
     fun itemById(id: String): DbMediaItem? =
         db.mediaItemQueries.selectById(id).executeAsOneOrNull()
 
+    fun itemsBySource(sourceId: String): List<DbMediaItem> =
+        db.mediaItemQueries.selectBySource(sourceId).executeAsList()
+
+    fun itemsByIds(ids: Collection<String>): List<DbMediaItem> =
+        ids.mapNotNull { itemById(it) }
+
     /** Total indexed items across enabled sources (for empty-state detection). */
     fun totalCount(): Long =
         db.mediaItemQueries.countTimeline().executeAsOne()
 
     /** Removes one indexed row after its source copy has actually been deleted. */
     fun deleteMedia(id: String) = db.mediaItemQueries.delete(id)
+
+    /**
+     * Replaces one index row after an Edit changed the source object.
+     *
+     * A source may return a new id and filename (MEGA/NAS upload a new node,
+     * Android/desktop keep the same path but may rename it), so the old row is
+     * deleted and a fresh one inserted rather than updated in place. Cache paths
+     * and EXIF metadata are deliberately dropped: both describe the old bytes.
+     */
+    fun replaceEditedMedia(
+        oldId: String,
+        replacement: RemoteMedia,
+        source: SourceConfig,
+        nowEpochMs: Long,
+    ): DbMediaItem {
+        val newId = "${source.id}:${replacement.remoteId}"
+        db.transaction {
+            db.mediaItemQueries.delete(oldId)
+            db.mediaItemQueries.upsert(
+                id = newId,
+                sourceId = source.id,
+                remoteId = replacement.remoteId,
+                displayName = replacement.displayName,
+                mimeType = replacement.mimeType,
+                isVideo = if (replacement.isVideo) 1L else 0L,
+                sizeBytes = replacement.sizeBytes,
+                width = replacement.width?.toLong(),
+                height = replacement.height?.toLong(),
+                dateTaken = replacement.dateTakenEpochMs,
+                contentHash = replacement.contentHash,
+                thumbCachePath = null,
+                originalCachePath = null,
+                syncState = "INDEXED",
+                remoteThumbUrl = replacement.thumbnailUrl,
+                indexedAt = nowEpochMs,
+                thumbCacheKey = ThumbnailKeys.forItem(source, replacement),
+            )
+        }
+        return itemById(newId) ?: error("Edited row $newId was not indexed")
+    }
 
     /**
      * Ensures the device-local source row exists and returns it. Called on

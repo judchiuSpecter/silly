@@ -19,6 +19,8 @@ kotlin {
             implementation(compose.foundation)
             implementation(compose.material3)
             implementation(libs.koin.core)
+            implementation(libs.kotlinx.coroutines.core)
+            implementation(libs.kotlinx.serialization.json)
         }
     }
 }

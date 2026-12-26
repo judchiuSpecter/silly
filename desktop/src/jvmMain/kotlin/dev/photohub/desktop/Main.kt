@@ -13,6 +13,7 @@ import dev.photohub.shared.data.AccountsController
 import dev.photohub.shared.data.ArchiveController
 import dev.photohub.shared.data.FullscreenImageController
 import dev.photohub.shared.data.MediaInfoController
+import dev.photohub.shared.data.MediaRepository
 import dev.photohub.shared.data.PhotoActionsController
 import dev.photohub.shared.data.SettingsStore
 import dev.photohub.shared.data.TimelineController
@@ -42,6 +43,16 @@ fun main() {
     val fullscreenImages = koin.get<FullscreenImageController>()
     val photoActions = koin.get<PhotoActionsController>()
     val mediaInfo = koin.get<MediaInfoController>()
+    val repository = koin.get<MediaRepository>()
+
+    val api = LocalControlApi(
+        repository = repository,
+        actions = photoActions,
+        timeline = controller,
+    )
+    runCatching { api.start() }.onFailure { e ->
+        System.err.println("Silly local API disabled: ${e.message}")
+    }
 
     application {
         Window(
