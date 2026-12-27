@@ -24,6 +24,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -39,6 +40,9 @@ import dev.photohub.shared.db.MediaItem
 import dev.photohub.shared.platform.FullscreenDismissHandler
 import dev.photohub.shared.platform.VideoPlayer
 import dev.photohub.shared.platform.scrollWheelZoom
+import dev.photohub.shared.platform.setAsWallpaper
+import dev.photohub.shared.platform.shareMediaFile
+import kotlinx.coroutines.launch
 import java.io.File
 import kotlin.math.abs
 import kotlin.math.hypot
@@ -52,6 +56,9 @@ import kotlin.math.hypot
  * - Videos play inline through [dev.photohub.shared.platform.VideoPlayer] once
  *   a local path/content URI is available (ExoPlayer on Android, JavaFX media
  *   on desktop); until then they show their static thumbnail with a ▶ mark.
+ * - Photos-style export: **Share** opens the OS share sheet (WhatsApp etc.)
+ *   with the full original, and **Wallpaper** sets a photo as the system
+ *   wallpaper (Android; the button is hidden for videos).
  * - Dismissal is platform-native: device Back on Android, Escape on desktop.
  *   There is deliberately no on-screen close button. On touch screens, swipe
  *   left/right to step through [onPrevious]/[onNext], up to return to the tile
@@ -72,6 +79,36 @@ fun FullscreenPhotoViewer(
 ) {
     var imageModel by remember(item.id) { mutableStateOf(initialModel(item)) }
     var downloading by remember(item.id) { mutableStateOf(false) }
+
+    // Share / set-wallpaper, Photos-style. Sharing resolves the full
+    // original first (downloading it for remote items) because the share
+    // sheet must receive real bytes, not a thumbnail.
+    val scope = rememberCoroutineScope()
+    var actionMessage by remember(item.id) { mutableStateOf<String?>(null) }
+
+    fun shareCurrent() {
+        scope.launch {
+            actionMessage = null
+            val ref = shareableRef(item, images)
+            actionMessage = when {
+                ref == null -> "Original not available yet — check the connection and try again."
+                shareMediaFile(ref, item.mimeType) -> null
+                else -> "Couldn't share this file."
+            }
+        }
+    }
+
+    fun wallpaperCurrent() {
+        scope.launch {
+            actionMessage = null
+            val ref = shareableRef(item, images)
+            actionMessage = when {
+                ref == null -> "Original not available yet — check the connection and try again."
+                setAsWallpaper(ref) -> "Wallpaper set."
+                else -> "Couldn't set wallpaper."
+            }
+        }
+    }
 
     // Pinch/scroll zoom and pan for still images; reset whenever the item
     // changes so the next photo always opens at a normal, unzoomed size.
@@ -263,6 +300,18 @@ fun FullscreenPhotoViewer(
                 enabled = canMove && !busy,
                 content = { Text("Move") },
             )
+            TextButton(
+                onClick = { shareCurrent() },
+                enabled = !busy,
+                content = { Text("Share") },
+            )
+            if (!item.isVideoItem) {
+                TextButton(
+                    onClick = { wallpaperCurrent() },
+                    enabled = !busy,
+                    content = { Text("Wallpaper") },
+                )
+            }
         }
 
         // The viewer always offers info.
@@ -300,6 +349,21 @@ fun FullscreenPhotoViewer(
             }
         }
 
+        actionMessage?.let { message ->
+            Surface(
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.95f),
+                modifier = Modifier.align(Alignment.BottomCenter).padding(16.dp),
+            ) {
+                Text(
+                    message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                )
+            }
+        }
+
         // Before the original downloads, a video shows only its static
         // thumbnail (VideoPlayer needs a local path/content URI); mark it so
         // that still frame is not mistaken for a photo. Once playable, the
@@ -314,6 +378,22 @@ fun FullscreenPhotoViewer(
         }
     }
 }
+
+/**
+ * Best local reference to hand the OS share sheet / wallpaper setter:
+ * the downloaded original for remote items, a MediaStore `content://` URI
+ * for Android-local items, the file path for desktop-local items. Null
+ * when only a thumbnail exists — sharing that silently would send the
+ * user a 384px picture instead of their photo.
+ */
+private suspend fun shareableRef(
+    item: MediaItem,
+    images: FullscreenImageController?,
+): String? =
+    images?.ensureOriginal(item)
+        ?: item.originalCachePath?.takeIf { File(it).exists() }
+        ?: item.remoteThumbUrl?.takeIf { it.startsWith("content://") }
+        ?: item.remoteId.takeIf { File(it).exists() }
 
 /** Resolves what can be shown without a network request. */
 private fun initialModel(item: MediaItem): Any? {

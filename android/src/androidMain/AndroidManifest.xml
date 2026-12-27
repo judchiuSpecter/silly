@@ -55,5 +55,21 @@
                     android:path="/oauth2redirect" />
             </intent-filter>
         </activity>
+
+        <!--
+            Lets the share sheet (WhatsApp etc.) read cached originals that
+            Silly downloaded from Drive/MEGA/NAS. Only URIs handed to a
+            chooser intent with FLAG_GRANT_READ_URI_PERMISSION are readable,
+            and only inside the paths in file_paths.xml.
+        -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
     </application>
 </manifest>

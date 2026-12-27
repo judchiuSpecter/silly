@@ -175,6 +175,23 @@ expect fun displayName(ref: String): String
 expect fun openInBrowser(url: String): Boolean
 
 /**
+ * Shares a local media file ([path] may be a file path or, on Android, a
+ * MediaStore `content://` URI) through the OS share sheet — WhatsApp, mail,
+ * Bluetooth, … — the way Google Photos does. Desktop has no share sheet, so
+ * there this opens the file in the default application instead. Returns
+ * false when nothing could be shown to the user.
+ */
+expect fun shareMediaFile(path: String, mimeType: String): Boolean
+
+/**
+ * Sets a local image ([path] may be a file path or `content://` URI) as the
+ * system wallpaper. Android only; desktop and video items return false.
+ * Decoding happens off the main thread, and the bitmap is downsampled so a
+ * 50-megapixel original cannot exhaust memory.
+ */
+expect suspend fun setAsWallpaper(path: String): Boolean
+
+/**
  * True when large transfers should be allowed right now. Android treats any
  * metered connection as "no" so the NAS archiver only runs on Wi-Fi; desktop has
  * no mobile data concept and always allows it.

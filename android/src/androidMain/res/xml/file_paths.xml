@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Roots the FileProvider may hand to the share sheet. Downloaded originals
+    live under cache/photohub/ (see FullscreenImageController), thumbnails
+    alongside them; files/ covers anything Silly ever stores privately.
+    A URI is only readable by the app it was granted to, per share intent.
+-->
+<paths>
+    <cache-path name="cache" path="." />
+    <files-path name="files" path="." />
+    <external-cache-path name="external_cache" path="." />
+    <external-files-path name="external_files" path="." />
+</paths>
