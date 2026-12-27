@@ -161,6 +161,15 @@ fun App(
         if (prefs.confirmDelete) pendingDelete = items else performDelete(items)
     }
 
+    /** "MEGA (a@b) (3)"-style labels for where [items] currently live, in first-seen order. */
+    fun moveCurrentLocations(items: List<MediaItem>): List<String> {
+        val names = accountState.sources.associate { it.id to it.displayName }
+        return items.groupingBy { it.sourceId }.eachCount().entries.map { (sourceId, count) ->
+            val name = names[sourceId] ?: "Unknown source"
+            if (count > 1) "$name ($count)" else name
+        }
+    }
+
     fun moveDestinationsFor(items: List<MediaItem>): List<MoveDestination> {
         val excluded = items.map { it.sourceId }.toSet()
         return accountState.sources
@@ -383,6 +392,8 @@ fun App(
                 pendingMove?.let { items ->
                     MoveDestinationDialog(
                         destinations = moveDestinationsFor(items),
+                        currentLocations = moveCurrentLocations(items),
+                        itemCount = items.size,
                         onDismiss = { pendingMove = null },
                         onSelect = { destinationId ->
                             pendingMove = null

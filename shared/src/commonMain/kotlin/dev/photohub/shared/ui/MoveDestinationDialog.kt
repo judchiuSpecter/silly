@@ -21,6 +21,8 @@ internal data class MoveDestination(val id: String, val displayName: String)
 @Composable
 internal fun MoveDestinationDialog(
     destinations: List<MoveDestination>,
+    currentLocations: List<String> = emptyList(),
+    itemCount: Int = 1,
     onDismiss: () -> Unit,
     onSelect: (String) -> Unit,
 ) {
@@ -31,8 +33,19 @@ internal fun MoveDestinationDialog(
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
             ) {
+                if (currentLocations.isNotEmpty()) {
+                    Text(
+                        "Current location: ${currentLocations.joinToString(" · ")}",
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.padding(bottom = 4.dp),
+                    )
+                }
                 Text(
-                    "Choose where to send this item. Every move asks again — there is no default.",
+                    if (itemCount == 1) {
+                        "Choose where to send this item. Every move asks again — there is no default."
+                    } else {
+                        "Choose where to send these $itemCount items. Every move asks again — there is no default."
+                    },
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(bottom = 12.dp),
