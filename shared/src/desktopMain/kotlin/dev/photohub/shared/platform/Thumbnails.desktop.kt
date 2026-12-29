@@ -8,6 +8,7 @@ import okio.Path
 import java.awt.RenderingHints
 import java.awt.image.BufferedImage
 import java.io.File
+import java.util.concurrent.TimeUnit
 import javax.imageio.ImageIO
 import kotlin.math.roundToInt
 
@@ -47,7 +48,9 @@ actual suspend fun renderThumbnail(
             ?: return@withContext false
         scaleToFit(heic.toBufferedImage(), maxEdge)
     } else {
-        val decoded = decodeSubsampled(file, maxEdge) ?: return@withContext false
+        val decoded = decodeSubsampled(file, maxEdge)
+            ?: decodeVideoFrame(file, maxEdge)
+            ?: return@withContext false
         scaleToFit(decoded, maxEdge)
     }
 
@@ -160,6 +163,68 @@ private fun decodeSubsampled(file: File, maxEdge: Int): BufferedImage? = runCatc
         }
     }
 }.getOrNull()
+
+/**
+ * Extracts one video frame with ffmpeg. Desktop has no platform video decoder
+ * (ImageIO reads stills only), so MOV/MP4 thumbnails need an external tool.
+ * Returns null when ffmpeg is unavailable or the file yields no frame.
+ */
+private fun decodeVideoFrame(file: File, maxEdge: Int): BufferedImage? {
+    if (!ffmpegAvailable()) return null
+    val out = runCatching { File.createTempFile("photohub-vthumb-", ".jpg") }.getOrNull() ?: return null
+    try {
+        for (timestamp in VIDEO_SEEK_TIMES_SECONDS) {
+            val ok = runCatching {
+                val process = ProcessBuilder(
+                    "ffmpeg", "-v", "error",
+                    "-ss", timestamp.toString(),
+                    "-i", file.absolutePath,
+                    "-frames:v", "1",
+                    "-vf", "scale=$maxEdge:$maxEdge:force_original_aspect_ratio=decrease",
+                    "-q:v", "3", "-y", out.absolutePath,
+                ).redirectErrorStream(true).start()
+                val finished = process.waitFor(VIDEO_FRAME_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                if (!finished) {
+                    process.destroyForcibly()
+                    false
+                } else {
+                    // Drain remaining output so the child cannot block on a full pipe.
+                    runCatching { process.inputStream.readBytes() }
+                    process.exitValue() == 0 && out.length() > 0
+                }
+            }.getOrDefault(false)
+            if (ok) {
+                val image = runCatching { ImageIO.read(out) }.getOrNull()
+                if (image != null) return image
+            }
+        }
+        return null
+    } finally {
+        out.delete()
+    }
+}
+
+@Volatile
+private var ffmpegAvailableCached: Boolean? = null
+
+private fun ffmpegAvailable(): Boolean {
+    ffmpegAvailableCached?.let { return it }
+    val available = runCatching {
+        val process = ProcessBuilder("ffmpeg", "-version").redirectErrorStream(true).start()
+        val finished = process.waitFor(5, TimeUnit.SECONDS)
+        if (!finished) {
+            process.destroyForcibly()
+            false
+        } else {
+            process.exitValue() == 0
+        }
+    }.getOrDefault(false)
+    ffmpegAvailableCached = available
+    return available
+}
+
+private val VIDEO_SEEK_TIMES_SECONDS = listOf(0.0, 1.0)
+private const val VIDEO_FRAME_TIMEOUT_SECONDS = 30L
 
 /** Scales [src] so its longest edge is [maxEdge], preserving aspect ratio. */
 private fun scaleToFit(src: BufferedImage, maxEdge: Int): BufferedImage {

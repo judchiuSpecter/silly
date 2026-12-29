@@ -3,6 +3,7 @@ package dev.photohub.shared.platform
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.util.Size
@@ -148,10 +149,11 @@ private fun Bitmap.resized(percent: Int): Bitmap {
 
 private suspend fun decodeFallback(sourceRef: String, maxEdge: Int): Bitmap? {
     if (sourceRef.startsWith("content://")) {
-        val staged = stageContentUri(sourceRef) ?: return decodeSubsampled(sourceRef, maxEdge)
+        val staged = stageContentUri(sourceRef)
+            ?: return decodeSubsampled(sourceRef, maxEdge) ?: decodeVideoFrameBitmap(sourceRef, maxEdge)
         return try {
             if (HeicDecoder.isHeic(staged)) decodeHeic(staged, maxEdge)
-            else decodeSubsampled(sourceRef, maxEdge)
+            else decodeSubsampled(sourceRef, maxEdge) ?: decodeVideoFrameBitmap(sourceRef, maxEdge)
         } finally {
             staged.delete()
         }
@@ -159,7 +161,32 @@ private suspend fun decodeFallback(sourceRef: String, maxEdge: Int): Bitmap? {
 
     val file = File(sourceRef)
     if (file.isFile && HeicDecoder.isHeic(file)) return decodeHeic(file, maxEdge)
-    return decodeSubsampled(sourceRef, maxEdge)
+    return decodeSubsampled(sourceRef, maxEdge) ?: decodeVideoFrameBitmap(sourceRef, maxEdge)
+}
+
+/**
+ * Extracts one video frame via MediaMetadataRetriever. BitmapFactory cannot
+ * decode video containers, so MOV/MP4 thumbnails need the platform retriever.
+ */
+private fun decodeVideoFrameBitmap(sourceRef: String, maxEdge: Int): Bitmap? {
+    val retriever = MediaMetadataRetriever()
+    try {
+        if (sourceRef.startsWith("content://")) {
+            retriever.setDataSource(AndroidPlatform.appContext, Uri.parse(sourceRef))
+        } else {
+            retriever.setDataSource(sourceRef)
+        }
+        // Near the start, but not frame zero: some encoders emit a black or
+        // incomplete first frame. Fall back to the first frame if needed.
+        val frame = retriever.getFrameAtTime(500_000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            ?: retriever.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            ?: return null
+        return frame.fit(maxEdge)
+    } catch (t: Throwable) {
+        return null
+    } finally {
+        runCatching { retriever.release() }
+    }
 }
 
 /**
