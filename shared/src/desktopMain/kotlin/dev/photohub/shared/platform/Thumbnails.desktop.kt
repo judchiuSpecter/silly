@@ -29,14 +29,22 @@ actual suspend fun renderThumbnail(
     sourceRef: String,
     target: Path,
     maxEdge: Int,
+    allowFullHeicFallback: Boolean,
 ): Boolean = withContext(Dispatchers.IO) {
     val file = File(sourceRef)
     if (!file.isFile) return@withContext false
 
     val scaled = if (HeicDecoder.isHeic(file)) {
-        // Only the embedded preview is decoded. Expanding the full HEIF grid
-        // costs ~10s and ~800MB per file and made the timeline spin.
-        val heic = HeicDecoder.decodePreview(file) ?: return@withContext false
+        // Only the embedded preview is decoded by default. Expanding the full
+        // HEIF grid costs ~4s and ~600MB per file. A local-library scan has
+        // nothing to show for that cost (the original is already on disk
+        // either way), so it skips files without a preview. Callers that
+        // already downloaded the whole original just to get here (MEGA, NAS)
+        // opt into the fallback instead, since the expensive part already
+        // happened.
+        val heic = HeicDecoder.decodePreview(file)
+            ?: (if (allowFullHeicFallback) HeicDecoder.decodeFull(file) else null)
+            ?: return@withContext false
         scaleToFit(heic.toBufferedImage(), maxEdge)
     } else {
         val decoded = decodeSubsampled(file, maxEdge) ?: return@withContext false

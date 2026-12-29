@@ -175,6 +175,34 @@ class TimelineController(
     }
 
     /**
+     * Finishes thumbnailing one remote source in a single pass, ignoring the
+     * per-refresh cap ([ThumbnailStore.REMOTE_THUMB_LIMIT] / [NAS_THUMB_BATCH]).
+     *
+     * Those caps exist so a periodic background refresh cannot turn into a
+     * multi-gigabyte download out of nowhere; this is the deliberate opposite —
+     * a one-off, explicitly requested catch-up (e.g. after connecting a large
+     * MEGA/NAS account, or after a thumbnailing bug fix) that is expected to
+     * take a while and download a lot. Local and Drive sources have nothing to
+     * backfill this way: [ThumbnailStore.generateMissing] already has no cap.
+     */
+    suspend fun backfillThumbnails(sourceId: String): ThumbnailStore.Stats = withContext(Dispatchers.IO) {
+        val config = repository.sourceById(sourceId) ?: error("Unknown source: $sourceId")
+        require(config.type in REMOTE_THUMB_TYPES) { "${config.type} has no remote thumbnail backlog" }
+        val source = sources.create(config) ?: error("Could not connect to ${config.displayName}")
+        val stats = thumbnails.fetchRemote(
+            source,
+            limit = Int.MAX_VALUE,
+            onProgress = { completed ->
+                if (completed % THUMB_REFRESH_INTERVAL == 0) {
+                    _state.value = _state.value.copy(items = page())
+                }
+            },
+        )
+        _state.value = _state.value.copy(items = page())
+        stats
+    }
+
+    /**
      * Re-attempts exactly one source, bypassing the "already failed" skip in
      * [refresh]. This is what the Sources screen's retry action calls: it
      * clears the alert on success, or replaces it with whatever went wrong

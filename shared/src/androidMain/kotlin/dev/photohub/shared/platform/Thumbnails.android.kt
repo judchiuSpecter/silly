@@ -40,7 +40,11 @@ actual suspend fun renderThumbnail(
     sourceRef: String,
     target: Path,
     maxEdge: Int,
+    allowFullHeicFallback: Boolean,
 ): Boolean = withContext(Dispatchers.IO) {
+    // allowFullHeicFallback is desktop-only: Android's no-preview fallback
+    // (ImageDecoder's hardware HEVC path, see decodeHeic below) is already
+    // cheap, so it is always attempted regardless of the caller.
     val bitmap = loadFromMediaStore(sourceRef, maxEdge)
         ?: decodeFallback(sourceRef, maxEdge)
         ?: return@withContext false

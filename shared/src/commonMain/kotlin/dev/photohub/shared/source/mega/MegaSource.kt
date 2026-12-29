@@ -139,7 +139,10 @@ class MegaSource(
 
             try {
                 downloadNode(node, raw) { }
-                if (!renderThumbnail(raw.toString(), target, THUMB_EDGE)) {
+                // The whole original was just downloaded, so a HEIC file with
+                // no small embedded preview is worth fully decoding here: the
+                // expensive part (the download) already happened.
+                if (!renderThumbnail(raw.toString(), target, THUMB_EDGE, allowFullHeicFallback = true)) {
                     error("Could not render a MEGA thumbnail for ${item.displayName}")
                 }
                 target

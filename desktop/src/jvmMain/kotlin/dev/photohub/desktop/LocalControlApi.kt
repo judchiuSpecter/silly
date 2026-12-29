@@ -37,6 +37,7 @@ class LocalControlApi(
         http.createContext("/actions/move") { ex -> handle(ex) { move(ex) } }
         http.createContext("/actions/delete") { ex -> handle(ex) { deleteItems(ex) } }
         http.createContext("/actions/purge") { ex -> handle(ex) { purgeExpired(ex) } }
+        http.createContext("/actions/backfill-thumbnails") { ex -> handle(ex) { backfillThumbnails(ex) } }
         http.executor = Executors.newFixedThreadPool(4) { r ->
             Thread(r, "silly-local-api").apply { isDaemon = true }
         }
@@ -202,6 +203,26 @@ class LocalControlApi(
             "succeeded" to outcome.succeeded.toString(),
             "failed" to outcome.failed.toString(),
             "message" to j(outcome.text),
+        )
+    }
+
+    /**
+     * One-off catch-up for a MEGA/NAS source's thumbnail backlog, ignoring the
+     * per-refresh cap that keeps the periodic background sync from turning
+     * into a multi-gigabyte download. Meant to be run by hand after connecting
+     * a large account or after a thumbnailing fix, not on a schedule.
+     */
+    private fun backfillThumbnails(ex: HttpExchange): String {
+        require(ex.requestMethod.equals("POST", ignoreCase = true)) { "POST required" }
+        val body = ex.requestBody.readBytes().toString(StandardCharsets.UTF_8)
+        val req = parseJsonMap(body)
+        val sourceId = req["sourceId"]?.asString() ?: error("sourceId required")
+        val stats = runBlocking { timeline.backfillThumbnails(sourceId) }
+        return obj(
+            "ok" to "true",
+            "generated" to stats.generated.toString(),
+            "reused" to stats.reused.toString(),
+            "failed" to stats.failed.toString(),
         )
     }
 
