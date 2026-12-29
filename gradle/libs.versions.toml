@@ -35,6 +35,11 @@ stately = "2.1.0"
 # Its own transitive dependency (metadata-extractor, Apache 2.0) resolves
 # from Maven Central as normal.
 openize-heic = "26.5"
+# openize-heic's own dependency, declared explicitly because the actual
+# dependency is libs/openize-heic-26.5.1-local.jar (a plain files() include,
+# so its POM's transitives are not resolved automatically). See the comment
+# next to its usage in shared/build.gradle.kts.
+metadata-extractor = "2.20.0"
 # Video playback: androidx.media3/ExoPlayer on Android, JavaFX media embedded
 # via SwingPanel on desktop. Each ships its own decoders, so neither needs a
 # system install (no VLC dependency).
@@ -96,6 +101,7 @@ stately-concurrency = { module = "co.touchlab:stately-concurrency", version.ref 
 # HEIC/HEIF thumbnails (M7), pure Java, no native deps so both JVM targets
 # share one decode path.
 openize-heic = { module = "com.aspose:openize-heic", version.ref = "openize-heic" }
+metadata-extractor = { module = "com.drewnoakes:metadata-extractor", version.ref = "metadata-extractor" }
 
 # AndroidX
 androidx-activity-compose = { module = "androidx.activity:activity-compose", version.ref = "androidx-activityCompose" }

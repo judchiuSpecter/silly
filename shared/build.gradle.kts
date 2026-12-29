@@ -80,7 +80,21 @@ kotlin {
 
             // HEIC/HEIF thumbnails (M7): same reasoning as sshj above — pure
             // Java, no native code, so one decode path covers both targets.
-            implementation(libs.openize.heic)
+            //
+            // Pinned to a locally-built jar rather than libs.openize.heic
+            // (com.aspose:openize-heic:26.5): 26.5 has a real decoder bug —
+            // any 180°-rotated HEIC (EXIF orientation 3, e.g. an upside-down
+            // iPhone photo) throws ArrayIndexOutOfBoundsException while
+            // reading its embedded preview, which showed up as blank
+            // thumbnails. Upstream fix: openize-com/openize-heic-java#14
+            // (one-line fix, not yet in a published release — Aspose's repo
+            // only mirrors tagged releases, and v26.5.1 only fixed a
+            // different, unrelated crash). libs/openize-heic-26.5.1-local.jar
+            // is v26.5.1 from GitHub with that issue's fix cherry-picked in;
+            // swap back to libs.openize.heic once a real upstream release
+            // includes it.
+            implementation(files("${rootDir}/libs/openize-heic-26.5.1-local.jar"))
+            implementation(libs.metadata.extractor)
 
             // Image loading
             implementation(libs.coil.compose)
