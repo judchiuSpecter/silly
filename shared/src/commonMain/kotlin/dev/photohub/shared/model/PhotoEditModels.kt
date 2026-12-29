@@ -12,8 +12,12 @@ data class PhotoEditOptions(
     val reduceSize: Boolean = false,
     /** 100 keeps the original dimensions; 0 clamps the longest edge to 1px. */
     val percent: Int = 100,
+    /** Clockwise 90-degree turns to apply, normalized to 0..3 by [rotateQuarterTurns]. */
+    val rotate: Int = 0,
 ) {
-    val hasChanges: Boolean get() = convertToJpg || reduceSize
+    /** Normalized so e.g. -1 and 3 (one turn counter-clockwise) compare equal. */
+    val rotateQuarterTurns: Int get() = ((rotate % 4) + 4) % 4
+    val hasChanges: Boolean get() = convertToJpg || reduceSize || rotateQuarterTurns != 0
 }
 
 /** Dimensions and byte size of one rendered edit, used for the live estimate. */

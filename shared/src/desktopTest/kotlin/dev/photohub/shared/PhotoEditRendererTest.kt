@@ -67,4 +67,60 @@ class PhotoEditRendererTest {
         assertEquals(expected, subIfd?.getString(ExifDirectoryBase.TAG_DATETIME_ORIGINAL)?.trim())
         assertEquals(expected, subIfd?.getString(ExifDirectoryBase.TAG_DATETIME_DIGITIZED)?.trim())
     }
+
+    @Test
+    fun rotatesClockwiseSwappingDimensionsAndMovingPixels() = runTest {
+        val dir = Files.createTempDirectory("photo-edit-rotate-test").toFile()
+        val source = File(dir, "source.png")
+        val output = File(dir, "edited.jpg")
+
+        // Left half red, right half black: after a clockwise turn the red
+        // block must have moved from the left edge to the top edge.
+        val original = BufferedImage(400, 200, BufferedImage.TYPE_INT_RGB).apply {
+            val g = createGraphics()
+            g.color = java.awt.Color.RED
+            g.fillRect(0, 0, 200, 200)
+            g.color = java.awt.Color.BLACK
+            g.fillRect(200, 0, 200, 200)
+            g.dispose()
+        }
+        ImageIO.write(original, "png", source)
+
+        val result = renderEditedImage(
+            sourceRef = source.absolutePath,
+            target = output.absolutePath.toPath(),
+            options = PhotoEditOptions(rotate = 1),
+            dateTakenEpochMs = 0L,
+        ).getOrThrow()
+
+        // Dimensions swap for a single quarter turn.
+        assertEquals(200, result.width)
+        assertEquals(400, result.height)
+
+        val rotated = ImageIO.read(output)
+        // Sampled away from the JPEG block boundary to avoid compression noise.
+        val topPixel = java.awt.Color(rotated.getRGB(100, 50))
+        val bottomPixel = java.awt.Color(rotated.getRGB(100, 350))
+        assertTrue(topPixel.red > 150 && topPixel.green < 80, "expected red near top, got $topPixel")
+        assertTrue(bottomPixel.red < 80, "expected black near bottom, got $bottomPixel")
+    }
+
+    @Test
+    fun rotateOfTwoQuarterTurnsKeepsOriginalDimensions() = runTest {
+        val dir = Files.createTempDirectory("photo-edit-rotate180-test").toFile()
+        val source = File(dir, "source.png")
+        val output = File(dir, "edited.jpg")
+
+        ImageIO.write(BufferedImage(400, 200, BufferedImage.TYPE_INT_RGB), "png", source)
+
+        val result = renderEditedImage(
+            sourceRef = source.absolutePath,
+            target = output.absolutePath.toPath(),
+            options = PhotoEditOptions(rotate = 2),
+            dateTakenEpochMs = 0L,
+        ).getOrThrow()
+
+        assertEquals(400, result.width)
+        assertEquals(200, result.height)
+    }
 }

@@ -85,7 +85,8 @@ actual suspend fun renderEditedImage(
             val bitmap = decodeFullImage(staged.path.toString())
                 ?: error("Could not decode ${File(staged.path.toString()).name}")
             try {
-                val scaled = if (options.reduceSize) bitmap.resized(options.percent) else bitmap
+                val resized = if (options.reduceSize) bitmap.resized(options.percent) else bitmap
+                val scaled = resized.rotated(options.rotateQuarterTurns)
                 val out = File(target.toString())
                 out.parentFile?.mkdirs()
                 val tmp = File(out.absolutePath + ".tmp")
@@ -95,6 +96,7 @@ actual suspend fun renderEditedImage(
                     if (!tmp.renameTo(out)) error("Could not write ${out.name}")
                 } finally {
                     tmp.delete()
+                    if (resized !== bitmap && resized !== scaled) resized.recycle()
                     if (scaled !== bitmap) scaled.recycle()
                 }
                 stampJpegDate(target, dateTakenEpochMs)
@@ -125,12 +127,13 @@ private fun decodeFullImage(ref: String): Bitmap? {
         // full-grid cost; thumbnails never do.
         return HeicDecoder.decodeFull(file)?.toBitmap()
     }
+    if (!ref.startsWith("content://")) {
+        return runCatching { BitmapFactory.decodeFile(ref) }.getOrNull()
+    }
     return runCatching {
         val resolver = AndroidPlatform.appContext.contentResolver
-        val uri = Uri.parse(ref)
-        resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
-            ?: BitmapFactory.decodeFile(ref)
-    }.getOrNull()
+        resolver.openInputStream(Uri.parse(ref))?.use { BitmapFactory.decodeStream(it) }
+    }.getOrNull() ?: runCatching { BitmapFactory.decodeFile(ref) }.getOrNull()
 }
 
 /** [percent] is linear: 100 keeps both edges, 0 makes the longest edge 1px. */
@@ -205,6 +208,13 @@ private fun decodeWithImageDecoder(file: File, maxEdge: Int): Bitmap? = runCatch
         }
     }
 }.getOrNull()
+
+/** Rotates clockwise by [quarterTurns] * 90 degrees; 0 returns [this] unchanged. */
+private fun Bitmap.rotated(quarterTurns: Int): Bitmap {
+    if (quarterTurns == 0) return this
+    val matrix = android.graphics.Matrix().apply { postRotate(90f * quarterTurns) }
+    return Bitmap.createBitmap(this, 0, 0, width, height, matrix, true)
+}
 
 private fun HeicDecoder.Rgba.toBitmap(): Bitmap {
     val colors = IntArray(width * height)

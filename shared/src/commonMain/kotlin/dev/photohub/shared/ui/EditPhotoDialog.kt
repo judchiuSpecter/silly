@@ -8,6 +8,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -39,13 +40,15 @@ fun EditPhotoDialog(
     onOptionsChange: (PhotoEditOptions) -> Unit,
     onApply: (PhotoEditOptions) -> Unit,
 ) {
-    var convertToJpg by remember { mutableStateOf(true) }
-    var reduceSize by remember { mutableStateOf(true) }
+    var convertToJpg by remember { mutableStateOf(false) }
+    var reduceSize by remember { mutableStateOf(false) }
     var percent by remember { mutableStateOf(90f) }
+    var rotate by remember { mutableStateOf(0) }
     val options = PhotoEditOptions(
         convertToJpg = convertToJpg,
         reduceSize = reduceSize,
         percent = percent.roundToInt().coerceIn(0, 100),
+        rotate = rotate,
     )
 
     LaunchedEffect(options) { onOptionsChange(options) }
@@ -112,6 +115,28 @@ fun EditPhotoDialog(
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Rotate", style = MaterialTheme.typography.bodyMedium)
+                    OutlinedButton(
+                        onClick = { rotate -= 1 },
+                        modifier = Modifier.padding(start = 12.dp),
+                    ) { Text("⟲ Left") }
+                    OutlinedButton(
+                        onClick = { rotate += 1 },
+                        modifier = Modifier.padding(start = 8.dp),
+                    ) { Text("⟳ Right") }
+                }
+                if (options.rotateQuarterTurns != 0) {
+                    Text(
+                        "${options.rotateQuarterTurns * 90}° clockwise",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
 
                 val current = state.estimate?.takeIf { state.estimateOptions == options }
                 Column(modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {

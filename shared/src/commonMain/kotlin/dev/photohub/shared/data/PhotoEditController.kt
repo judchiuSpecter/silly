@@ -326,7 +326,8 @@ class PhotoEditController(
     }
 
     private fun estimateKey(item: MediaItem, options: PhotoEditOptions): String =
-        "${item.id}|${item.sizeBytes}|${item.dateTaken}|${options.convertToJpg}|${options.reduceSize}|${options.percent}"
+        "${item.id}|${item.sizeBytes}|${item.dateTaken}|${options.convertToJpg}|${options.reduceSize}|" +
+            "${options.percent}|${options.rotateQuarterTurns}"
 
     private fun editedName(current: String, mimeType: String, options: PhotoEditOptions): String {
         if (!options.convertToJpg && mimeType == JPEG_MIME) return current

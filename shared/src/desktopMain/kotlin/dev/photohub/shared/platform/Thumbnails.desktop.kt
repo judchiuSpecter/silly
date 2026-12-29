@@ -78,7 +78,8 @@ actual suspend fun renderEditedImage(
             runCatching { ImageIO.read(file) }.getOrNull()
         } ?: error("Could not decode ${file.name}")
 
-        val scaled = if (options.reduceSize) decoded.resized(options.percent) else decoded.toRgb()
+        val resized = if (options.reduceSize) decoded.resized(options.percent) else decoded.toRgb()
+        val scaled = resized.rotated(options.rotateQuarterTurns)
         val out = File(target.toString())
         out.parentFile?.mkdirs()
         val tmp = File(out.absolutePath + ".tmp")
@@ -201,6 +202,26 @@ private fun HeicDecoder.Rgba.toBufferedImage(): BufferedImage =
             }
         }
     }
+
+/** Rotates clockwise by [quarterTurns] * 90 degrees; 0 returns [this] unchanged. */
+private fun BufferedImage.rotated(quarterTurns: Int): BufferedImage {
+    if (quarterTurns == 0) return this
+    val srcWidth = width
+    val srcHeight = height
+    val swapDimensions = quarterTurns % 2 != 0
+    val outWidth = if (swapDimensions) srcHeight else srcWidth
+    val outHeight = if (swapDimensions) srcWidth else srcHeight
+    val src = this
+    return BufferedImage(outWidth, outHeight, BufferedImage.TYPE_INT_RGB).apply {
+        createGraphics().run {
+            translate(outWidth / 2.0, outHeight / 2.0)
+            rotate(Math.PI / 2 * quarterTurns)
+            translate(-srcWidth / 2.0, -srcHeight / 2.0)
+            drawImage(src, 0, 0, null)
+            dispose()
+        }
+    }
+}
 
 private fun BufferedImage.toRgb(): BufferedImage {
     if (type == BufferedImage.TYPE_INT_RGB) return this
