@@ -38,6 +38,8 @@ class LocalControlApi(
         http.createContext("/actions/delete") { ex -> handle(ex) { deleteItems(ex) } }
         http.createContext("/actions/purge") { ex -> handle(ex) { purgeExpired(ex) } }
         http.createContext("/actions/backfill-thumbnails") { ex -> handle(ex) { backfillThumbnails(ex) } }
+        http.createContext("/actions/test-attach-mega-thumbnail") { ex -> handle(ex) { testAttachMegaThumbnail(ex) } }
+        http.createContext("/actions/test-fetch-mega-thumbnail") { ex -> handle(ex) { testFetchMegaThumbnail(ex) } }
         http.executor = Executors.newFixedThreadPool(4) { r ->
             Thread(r, "silly-local-api").apply { isDaemon = true }
         }
@@ -224,6 +226,36 @@ class LocalControlApi(
             "reused" to stats.reused.toString(),
             "failed" to stats.failed.toString(),
         )
+    }
+
+    /**
+     * One-off prototype endpoint: attaches a resident thumbnail attribute to
+     * a single MEGA node, to verify the write path before trusting it in the
+     * bulk backfill. Not meant to be called as part of any regular flow.
+     */
+    private fun testAttachMegaThumbnail(ex: HttpExchange): String {
+        require(ex.requestMethod.equals("POST", ignoreCase = true)) { "POST required" }
+        val body = ex.requestBody.readBytes().toString(StandardCharsets.UTF_8)
+        val req = parseJsonMap(body)
+        val sourceId = req["sourceId"]?.asString() ?: error("sourceId required")
+        val remoteId = req["remoteId"]?.asString() ?: error("remoteId required")
+        val message = runBlocking { timeline.testAttachMegaThumbnail(sourceId, remoteId) }
+        return obj("ok" to "true", "message" to j(message))
+    }
+
+    /**
+     * One-off prototype endpoint: fetches back a resident thumbnail
+     * attribute from a single MEGA node, to verify the read path before
+     * trusting it in [MegaSource.fetchThumbnail]'s normal flow.
+     */
+    private fun testFetchMegaThumbnail(ex: HttpExchange): String {
+        require(ex.requestMethod.equals("POST", ignoreCase = true)) { "POST required" }
+        val body = ex.requestBody.readBytes().toString(StandardCharsets.UTF_8)
+        val req = parseJsonMap(body)
+        val sourceId = req["sourceId"]?.asString() ?: error("sourceId required")
+        val remoteId = req["remoteId"]?.asString() ?: error("remoteId required")
+        val message = runBlocking { timeline.testFetchMegaThumbnail(sourceId, remoteId) }
+        return obj("ok" to "true", "message" to j(message))
     }
 
     private fun query(raw: String?): Map<String, String> {

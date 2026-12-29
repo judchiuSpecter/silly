@@ -123,17 +123,36 @@ class MegaSource(
      * The full download is unavoidable with this SDK; the important part is that
      * only the compact render is kept in the thumbnail cache, and the temporary
      * original is deleted even when decoding fails.
+     *
+     * A node freshly rendered this way also has its thumbnail attached back to
+     * MEGA as a resident `fa` attribute (best-effort — a failure here must not
+     * fail the thumbnail fetch itself), so the next read of the same node, from
+     * this app or another MEGA client, can skip the full download entirely. See
+     * [dev.carlsen.mega.Mega.attachThumbnail]/[dev.carlsen.mega.Mega.fetchThumbnail].
      */
     override suspend fun fetchThumbnail(item: RemoteMedia, target: Path): Result<Path> =
         runCatching {
+            val node = nodeFor(item.remoteId)
+            target.parent?.let { fileSystem.createDirectories(it) }
+
+            // If a resident thumbnail attribute is already attached to this
+            // node (written by a prior backfill/upload), fetch it directly
+            // instead of downloading the whole original — the same shortcut
+            // Drive's thumbnailLink and NAS's File Station give us.
+            if (node.fileAttrString?.contains("0*") == true) {
+                val resident = runCatching { account.mega.fetchThumbnail(node) }.getOrNull()
+                if (resident != null) {
+                    fileSystem.write(target) { write(resident) }
+                    return@runCatching target
+                }
+            }
+
             // Rendering a thumbnail means downloading the whole node with this
             // SDK. Large videos are common on MEGA and would turn a background
             // refresh into a multi-gigabyte transfer, so skip them explicitly.
             if (item.isVideo && item.sizeBytes > MAX_VIDEO_THUMB_BYTES) {
                 error("Video ${item.displayName} is too large to thumbnail")
             }
-            val node = nodeFor(item.remoteId)
-            target.parent?.let { fileSystem.createDirectories(it) }
             val raw = target.parent?.resolve("${target.name}.original")
                 ?: error("Thumbnail path has no parent directory")
 
@@ -145,11 +164,62 @@ class MegaSource(
                 if (!renderThumbnail(raw.toString(), target, THUMB_EDGE, allowFullHeicFallback = true)) {
                     error("Could not render a MEGA thumbnail for ${item.displayName}")
                 }
+                runCatching {
+                    val bytes = fileSystem.read(target) { readByteArray() }
+                    account.mega.attachThumbnail(node, bytes)
+                }
                 target
             } finally {
                 runCatching { fileSystem.delete(raw) }
             }
         }
+
+    /**
+     * One-off prototype: downloads [remoteId], renders a thumbnail exactly
+     * like [fetchThumbnail] does, then attaches it to the MEGA node itself
+     * via `Mega.attachThumbnail()` so it becomes resident server-side (same
+     * model as Drive's `thumbnailLink` / NAS's File Station thumbnails).
+     *
+     * Not wired into the normal sync path yet — this exists only to verify
+     * the write path (encrypt → ufa → pfa) actually works against a real
+     * MEGA account before using it in the bulk backfill.
+     */
+    /**
+     * One-off prototype: fetches [remoteId]'s resident thumbnail attribute
+     * via [dev.carlsen.mega.Mega.fetchThumbnail] (the read path) and writes
+     * the decrypted bytes to the cache dir, to verify end-to-end that what
+     * comes back is a valid, readable JPEG without downloading the original.
+     */
+    suspend fun fetchThumbnailForTest(remoteId: String): Result<String> = runCatching {
+        val node = nodeFor(remoteId)
+        val bytes = account.mega.fetchThumbnail(node)
+            ?: error("No resident thumbnail attribute on node $remoteId (fa=${node.fileAttrString})")
+        val cache = cacheDir
+        fileSystem.createDirectories(cache)
+        val out = cache.resolve("$remoteId.fetched.jpg")
+        fileSystem.write(out) { write(bytes) }
+        "fetched ${bytes.size} bytes from node ${node.hash}, wrote to $out"
+    }
+
+    suspend fun attachThumbnailForTest(remoteId: String): Result<String> = runCatching {
+        val node = nodeFor(remoteId)
+        val cache = cacheDir
+        fileSystem.createDirectories(cache)
+        val raw = cache.resolve("$remoteId.original")
+        val thumb = cache.resolve("$remoteId.thumb.jpg")
+        try {
+            downloadNode(node, raw) { }
+            if (!renderThumbnail(raw.toString(), thumb, THUMB_EDGE, allowFullHeicFallback = true)) {
+                error("Could not render a thumbnail for $remoteId")
+            }
+            val bytes = fileSystem.read(thumb) { readByteArray() }
+            account.mega.attachThumbnail(node, bytes)
+            "attached ${bytes.size} bytes to node ${node.hash} (fa=${node.fileAttrString})"
+        } finally {
+            runCatching { fileSystem.delete(raw) }
+            runCatching { fileSystem.delete(thumb) }
+        }
+    }
 
     override suspend fun downloadOriginal(
         item: RemoteMedia,

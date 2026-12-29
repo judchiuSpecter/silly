@@ -4,6 +4,7 @@ import dev.photohub.shared.db.MediaItem
 import dev.photohub.shared.model.SourceConfig
 import dev.photohub.shared.model.SourceType
 import dev.photohub.shared.source.SourceRegistry
+import dev.photohub.shared.source.mega.MegaSource
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -200,6 +201,30 @@ class TimelineController(
         )
         _state.value = _state.value.copy(items = page())
         stats
+    }
+
+    /**
+     * One-off prototype, not part of the normal sync path: attaches a
+     * resident MEGA thumbnail attribute (`fa`) to a single node, to verify
+     * the write path end-to-end before trusting it in a bulk backfill.
+     */
+    suspend fun testAttachMegaThumbnail(sourceId: String, remoteId: String): String = withContext(Dispatchers.IO) {
+        val config = repository.sourceById(sourceId) ?: error("Unknown source: $sourceId")
+        require(config.type == SourceType.MEGA) { "${config.type} is not MEGA" }
+        val source = sources.create(config) as? MegaSource ?: error("Could not connect to ${config.displayName}")
+        source.attachThumbnailForTest(remoteId).getOrThrow()
+    }
+
+    /**
+     * One-off prototype, not part of the normal sync path: fetches back a
+     * resident MEGA thumbnail attribute (`fa`) for a single node, to verify
+     * the read path end-to-end before trusting it in [MegaSource.fetchThumbnail].
+     */
+    suspend fun testFetchMegaThumbnail(sourceId: String, remoteId: String): String = withContext(Dispatchers.IO) {
+        val config = repository.sourceById(sourceId) ?: error("Unknown source: $sourceId")
+        require(config.type == SourceType.MEGA) { "${config.type} is not MEGA" }
+        val source = sources.create(config) as? MegaSource ?: error("Could not connect to ${config.displayName}")
+        source.fetchThumbnailForTest(remoteId).getOrThrow()
     }
 
     /**

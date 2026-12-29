@@ -17,10 +17,14 @@ import dev.carlsen.mega.dto.GenericEvent
 import dev.carlsen.mega.dto.LoginMsg
 import dev.carlsen.mega.dto.LoginResp
 import dev.carlsen.mega.dto.MoveFileMsg
+import dev.carlsen.mega.dto.PfaMsg
 import dev.carlsen.mega.dto.PreloginMsg
 import dev.carlsen.mega.dto.PreloginResp
 import dev.carlsen.mega.dto.QuotaMsg
 import dev.carlsen.mega.dto.QuotaResp
+import dev.carlsen.mega.dto.UfaFetchMsg
+import dev.carlsen.mega.dto.UfaMsg
+import dev.carlsen.mega.dto.UfaResp
 import dev.carlsen.mega.dto.UploadCompleteMsg
 import dev.carlsen.mega.dto.UploadCompleteMsg.UploadNode
 import dev.carlsen.mega.dto.UploadCompleteResp
@@ -53,6 +57,7 @@ import io.ktor.client.request.headers
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.HttpResponse
+import io.ktor.client.statement.bodyAsBytes
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.contentType
@@ -996,6 +1001,7 @@ class Mega(
                     meta.mac = MegaUtils.a32ToBytes(intArrayOf(compKey[6], compKey[7]))
                     meta.compkey = MegaUtils.a32ToBytes(compKey)
                     node.meta = meta
+                    node.fileAttrString = itm.fa
                 }
 
                 NodeType.FOLDER -> {
@@ -1334,5 +1340,158 @@ class Mega(
             chunkMacs = Array(chunks.size) { ByteArray(0) },
             completionHandle = ByteArray(0)
         )
+    }
+
+    /**
+     * Uploads [thumbnailBytes] (already a small JPEG, no further encoding
+     * needed) as MEGA's "thumbnail" file attribute (type 0) and attaches it
+     * to [node], making it resident on MEGA itself and fetchable by any
+     * client without downloading the original — the same model Google Drive
+     * and Synology File Station already use.
+     *
+     * This is a write path we hadn't exercised before (listing/downloading
+     * only); intentionally kept separate from [downloadFile]/[uploadFile] so
+     * a failure here never affects the normal transfer paths.
+     */
+    @OptIn(DelicateCryptographyApi::class)
+    suspend fun attachThumbnail(node: Node, thumbnailBytes: ByteArray) {
+        // Attribute blobs are AES-128-CBC encrypted (zero IV) with just the
+        // first 16 bytes of the file's 32-byte key, zero-padded to a 16-byte
+        // boundary. See MEGA's protocol / qgustavor/mega's AES.encryptCBC.
+        val fileKey = node.meta.key.copyOfRange(0, 16)
+        val cipher = MegaUtils.getAesCBCCipher(fileKey)
+        val zeroIv = ByteArray(16)
+        val padded = MegaUtils.paddnull(thumbnailBytes, 16)
+        val encrypted = cipher.encryptWithIvBlocking(zeroIv, padded)
+
+        // Step 1 ("ufa"): request an upload URL for this attribute's bytes.
+        val ufaMsg = UfaMsg(cmd = "ufa", s = encrypted.size.toLong(), ssl = 2)
+        val ufaResult = apiRequest(Json.encodeToString(arrayOf(ufaMsg)))
+        val ufaResp = Json.decodeFromString<Array<UfaResp>>(ufaResult)[0]
+        var uploadUrl = ufaResp.p
+        if (uploadUrl.startsWith("http://")) {
+            uploadUrl = "https://${uploadUrl.removePrefix("http://")}"
+        }
+
+        // Step 2: POST the encrypted bytes. The path suffix is the attribute
+        // type index (0 = thumbnail), not a byte offset like regular chunk
+        // uploads. The response body is the attribute's handle.
+        var handle: ByteArray? = null
+        var lastError: Exception? = null
+        var sleepTime = minSleepTime
+        for (retry in 0..RETRIES) {
+            try {
+                val response: HttpResponse = httpClient.post("$uploadUrl/0") {
+                    setBody(encrypted)
+                }
+                if (response.status.value == 200) {
+                    val body = response.bodyAsBytes()
+                    if (body.isEmpty()) throw MegaException("MEGA returned an empty attribute handle")
+                    handle = body
+                    lastError = null
+                    break
+                }
+                lastError = MegaException("HTTP status: ${response.status.value}")
+            } catch (e: Exception) {
+                lastError = e
+            }
+            delay(sleepTime.inWholeMilliseconds)
+            sleepTime = (sleepTime.inWholeMilliseconds * 2).coerceAtMost(maxSleepTime.inWholeMilliseconds).toDuration(DurationUnit.MILLISECONDS)
+        }
+        lastError?.let { throw it }
+        val attrHandle = handle ?: throw MegaException("Attribute upload failed: no handle returned")
+
+        // Step 3 ("pfa"): attach the uploaded attribute (by its handle) to
+        // the node as its thumbnail ("0*<handle>").
+        val pfaMsg = PfaMsg(
+            cmd = "pfa",
+            n = node.hash,
+            fa = "0*${MegaUtils.base64urlEncode(attrHandle)}",
+        )
+        apiRequest(Json.encodeToString(arrayOf(pfaMsg)))
+
+        // Reflect locally so repeated calls in the same session can skip
+        // nodes that already have a thumbnail attached.
+        node.fileAttrString = pfaMsg.fa
+    }
+
+    /**
+     * Fetches and decrypts [node]'s resident thumbnail attribute (type 0),
+     * previously written by [attachThumbnail], without downloading the
+     * original file. Returns null if [node] has no such attribute.
+     *
+     * Protocol (confirmed against the official SDK's `fileattributefetch.cpp`
+     * / `CommandGetFA` and a third-party Rust client's `download_attribute`):
+     *  1. Parse `node.fileAttrString` (e.g. "0*m1PMQ0bOiRI/1*xxx") for the
+     *     type-0 entry's handle.
+     *  2. "ufa" request keyed by that handle (`fah`, not `s`) → `{"p":"<url>"}`.
+     *  3. POST the raw 8 attribute-handle bytes (decoded from the base64url
+     *     string) to "<url>/0" (0 = thumbnail type index, same suffix as the
+     *     upload side). The response body is NOT just the ciphertext: it's
+     *     an 8-byte opaque hash, then a 4-byte little-endian length, then
+     *     the AES-128-CBC (zero IV) encrypted attribute bytes themselves.
+     *  4. Decrypt with the same zero-IV CBC scheme as the write path, using
+     *     the first 16 bytes of the node's own key, and trim to the decoded
+     *     length (the ciphertext is block-padded).
+     */
+    @OptIn(DelicateCryptographyApi::class)
+    suspend fun fetchThumbnail(node: Node): ByteArray? {
+        val attrString = node.fileAttrString ?: return null
+        // Each "/"-separated entry may be prefixed with "<n>:" (an internal
+        // sequence number MEGA assigns per attribute addition) before the
+        // "<type>*<handle>" part, e.g. "902:0*m1PMQ0bOiRI".
+        val handleB64 = attrString.split('/')
+            .map { it.substringAfter(':') }
+            .firstOrNull { it.startsWith("0*") }
+            ?.removePrefix("0*")
+            ?: return null
+
+        val ufaMsg = UfaFetchMsg(cmd = "ufa", fah = handleB64, ssl = 2, r = 1, v = 3)
+        val ufaResult = apiRequest(Json.encodeToString(arrayOf(ufaMsg)))
+        val ufaResp = Json.decodeFromString<Array<UfaResp>>(ufaResult)[0]
+        var fetchUrl = ufaResp.p
+        if (fetchUrl.startsWith("http://")) {
+            fetchUrl = "https://${fetchUrl.removePrefix("http://")}"
+        }
+
+        val handleBytes = MegaUtils.base64urlDecode(handleB64)
+
+        var body: ByteArray? = null
+        var lastError: Exception? = null
+        var sleepTime = minSleepTime
+        for (retry in 0..RETRIES) {
+            try {
+                val response: HttpResponse = httpClient.post("$fetchUrl/0") {
+                    setBody(handleBytes)
+                }
+                if (response.status.value == 200) {
+                    body = response.bodyAsBytes()
+                    lastError = null
+                    break
+                }
+                lastError = MegaException("HTTP status: ${response.status.value}")
+            } catch (e: Exception) {
+                lastError = e
+            }
+            delay(sleepTime.inWholeMilliseconds)
+            sleepTime = (sleepTime.inWholeMilliseconds * 2).coerceAtMost(maxSleepTime.inWholeMilliseconds).toDuration(DurationUnit.MILLISECONDS)
+        }
+        lastError?.let { throw it }
+        val raw = body ?: return null
+
+        // 8-byte hash + 4-byte little-endian length header precede the
+        // encrypted payload (matches the real SDK's fetch response layout).
+        if (raw.size < 12) throw MegaException("MEGA attribute response too short (${raw.size} bytes)")
+        val declaredLen = (raw[8].toInt() and 0xFF) or
+            ((raw[9].toInt() and 0xFF) shl 8) or
+            ((raw[10].toInt() and 0xFF) shl 16) or
+            ((raw[11].toInt() and 0xFF) shl 24)
+        val encrypted = raw.copyOfRange(12, raw.size)
+
+        val fileKey = node.meta.key.copyOfRange(0, 16)
+        val cipher = MegaUtils.getAesCBCCipher(fileKey)
+        val zeroIv = ByteArray(16)
+        val decrypted = cipher.decryptWithIvBlocking(zeroIv, encrypted)
+        return decrypted.copyOfRange(0, declaredLen.coerceAtMost(decrypted.size))
     }
 }
