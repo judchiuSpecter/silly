@@ -37,8 +37,8 @@ import dev.photohub.shared.data.TimelineController
 import dev.photohub.shared.db.MediaItem
 import kotlinx.coroutines.flow.MutableStateFlow
 
-/** The two screens PhotoHub has. Kept as an enum — a nav library would be overkill. */
-private enum class Screen { TIMELINE, ACCOUNTS }
+/** The screens PhotoHub has. Kept as an enum — a nav library would be overkill. */
+private enum class Screen { TIMELINE, ACCOUNTS, TRASH }
 
 /** Items waiting in the Edit dialog, with an exact original ref when available. */
 private data class PendingEdit(
@@ -175,6 +175,28 @@ fun App(
         infoItem = null
     }
 
+    /** Everything currently in Trash; re-read whenever the Trash screen is open. */
+    var trashedItems by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
+
+    fun refreshTrash() {
+        trashedItems = photoActions?.trashedItems() ?: emptyList()
+    }
+
+    LaunchedEffect(screen) {
+        if (screen == Screen.TRASH) refreshTrash()
+    }
+
+    fun performRestore(item: MediaItem) {
+        photoActions?.restore(item)
+        refreshTrash()
+        controller.requestRefresh()
+    }
+
+    fun performDeleteForever(item: MediaItem) {
+        val actions = photoActions ?: return
+        actions.requestDeleteForever(listOf(item)) { refreshTrash() }
+    }
+
     fun performDelete(items: List<MediaItem>) {
         val actions = photoActions ?: return
         if (items.isEmpty()) return
@@ -236,14 +258,19 @@ fun App(
                         val results = searchResults
                         Text(
                             when {
-                                screen != Screen.TIMELINE -> "Settings"
+                                screen == Screen.TRASH -> "Trash"
+                                screen == Screen.ACCOUNTS -> "Settings"
                                 results != null -> "Search results (${results.size})"
                                 else -> "Silly"
                             },
                         )
                     },
                     navigationIcon = {
-                        if (screen != Screen.TIMELINE) {
+                        if (screen == Screen.TRASH) {
+                            IconButton(onClick = { screen = Screen.ACCOUNTS }) {
+                                Text("\u2190")
+                            }
+                        } else if (screen != Screen.TIMELINE) {
                             IconButton(onClick = { screen = Screen.TIMELINE }) {
                                 Text("\u2190")
                             }
@@ -355,6 +382,17 @@ fun App(
                                 confirmDelete = prefs.confirmDelete,
                                 onConfirmDeleteChange = settings::setConfirmDelete,
                                 onRetrySource = { id -> controller.requestRetrySource(id) },
+                                onOpenTrash = { screen = Screen.TRASH },
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
+
+                        Screen.TRASH -> {
+                            TrashScreen(
+                                items = trashedItems,
+                                busy = busy,
+                                onRestore = ::performRestore,
+                                onDeleteForever = ::performDeleteForever,
                                 modifier = Modifier.fillMaxSize(),
                             )
                         }
@@ -441,8 +479,9 @@ fun App(
                         },
                         text = {
                             Text(
-                                "This removes the item(s) from their current source. " +
-                                    "This cannot be undone.",
+                                "This moves the item(s) to Trash. You can restore them from " +
+                                    "Settings > Trash within 24 hours, after which they are " +
+                                    "removed from their source for good.",
                             )
                         },
                         confirmButton = {

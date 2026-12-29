@@ -43,6 +43,7 @@ class BulkSelectTest {
         syncState = syncState,
         remoteThumbUrl = null,
         indexedAt = 0,
+        trashedAt = null,
     )
 
     @Test

@@ -36,6 +36,7 @@ class LocalControlApi(
         http.createContext("/actions/status") { ex -> handle(ex) { actionStatus() } }
         http.createContext("/actions/move") { ex -> handle(ex) { move(ex) } }
         http.createContext("/actions/delete") { ex -> handle(ex) { deleteItems(ex) } }
+        http.createContext("/actions/purge") { ex -> handle(ex) { purgeExpired(ex) } }
         http.executor = Executors.newFixedThreadPool(4) { r ->
             Thread(r, "silly-local-api").apply { isDaemon = true }
         }
@@ -156,6 +157,12 @@ class LocalControlApi(
         )
     }
 
+    /**
+     * Soft-deletes into Trash, same as the in-app Delete action — not an
+     * immediate/permanent delete. Automation that needs the item gone right
+     * away (bypassing the 24h undo window) should follow up with
+     * [purgeExpired], or wait for the daily sweep.
+     */
     private fun deleteItems(ex: HttpExchange): String {
         require(ex.requestMethod.equals("POST", ignoreCase = true)) { "POST required" }
         val body = ex.requestBody.readBytes().toString(StandardCharsets.UTF_8)
@@ -174,6 +181,24 @@ class LocalControlApi(
             "ok" to (outcome.failed == 0).toString(),
             "started" to "true",
             "requested" to items.size.toString(),
+            "succeeded" to outcome.succeeded.toString(),
+            "failed" to outcome.failed.toString(),
+            "message" to j(outcome.text),
+        )
+    }
+
+    /**
+     * Runs the retention sweep immediately: anything already past the 24h
+     * window is deleted for real right now, rather than waiting for the
+     * daily background job. Items still inside the window are untouched.
+     */
+    private fun purgeExpired(ex: HttpExchange): String {
+        require(ex.requestMethod.equals("POST", ignoreCase = true)) { "POST required" }
+        if (actions.state.value.running) return obj("ok" to "false", "started" to "false", "message" to j("another action is already running"))
+        val outcome = runBlocking { actions.purgeExpired().getOrThrow() }
+        return obj(
+            "ok" to (outcome.failed == 0).toString(),
+            "started" to "true",
             "succeeded" to outcome.succeeded.toString(),
             "failed" to outcome.failed.toString(),
             "message" to j(outcome.text),

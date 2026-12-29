@@ -67,6 +67,7 @@ fun AccountsScreen(
     confirmDelete: Boolean = true,
     onConfirmDeleteChange: (Boolean) -> Unit = {},
     onRetrySource: (String) -> Unit,
+    onOpenTrash: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val state by controller.state.collectAsState()
@@ -172,6 +173,7 @@ fun AccountsScreen(
             confirmDelete = confirmDelete,
             onConfirmDeleteChange = onConfirmDeleteChange,
         )
+        TrashEntryCard(onOpenTrash = onOpenTrash)
     }
 
     if (showAddSource) {
@@ -1034,6 +1036,28 @@ private fun ActionsCard(
                 }
                 Switch(checked = confirmDelete, onCheckedChange = onConfirmDeleteChange)
             }
+        }
+    }
+}
+
+/** Opens the Trash screen; deliberately no badge/count here, by design. */
+@Composable
+private fun TrashEntryCard(onOpenTrash: () -> Unit) {
+    Card(Modifier.fillMaxWidth().clickable(onClick = onOpenTrash)) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column {
+                Text("Trash", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "Deleted items, undoable for 24 hours.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Text("\u2192", style = MaterialTheme.typography.titleMedium)
         }
     }
 }

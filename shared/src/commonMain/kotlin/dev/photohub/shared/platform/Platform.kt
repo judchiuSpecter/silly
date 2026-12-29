@@ -51,6 +51,9 @@ fun migrateSchema(driver: SqlDriver) {
     runCatching {
         driver.execute(null, "ALTER TABLE MediaItem ADD COLUMN thumbCacheKey TEXT", 0)
     }
+    runCatching {
+        driver.execute(null, "ALTER TABLE MediaItem ADD COLUMN trashedAt INTEGER", 0)
+    }
 }
 
 /**

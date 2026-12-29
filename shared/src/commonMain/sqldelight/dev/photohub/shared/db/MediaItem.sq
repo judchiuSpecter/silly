@@ -26,6 +26,11 @@ CREATE TABLE MediaItem (
     -- For local items this is the on-device URI; for remote items a hint for refetch.
     remoteThumbUrl TEXT,
     indexedAt     INTEGER NOT NULL,
+    -- Null while live. Set to the epoch-ms of a Delete action, which only
+    -- hides the row from the timeline; the real source.delete() happens (and
+    -- this row is removed outright) once the retention window in the daily
+    -- sweep has passed. Lets every Delete be undone from Settings > Trash.
+    trashedAt     INTEGER,
     FOREIGN KEY(sourceId) REFERENCES Source(id) ON DELETE CASCADE
 );
 
@@ -39,7 +44,7 @@ timelinePage:
 SELECT MediaItem.*
 FROM MediaItem
 JOIN Source ON Source.id = MediaItem.sourceId
-WHERE Source.enabled = 1
+WHERE Source.enabled = 1 AND MediaItem.trashedAt IS NULL
 ORDER BY dateTaken DESC
 LIMIT :limit OFFSET :offset;
 
@@ -65,7 +70,7 @@ countTimeline:
 SELECT COUNT(*)
 FROM MediaItem
 JOIN Source ON Source.id = MediaItem.sourceId
-WHERE Source.enabled = 1;
+WHERE Source.enabled = 1 AND MediaItem.trashedAt IS NULL;
 
 -- Split into insert + update rather than SQLite's `ON CONFLICT ... DO UPDATE`:
 -- some Android devices ship an SQLite build old enough to reject upsert syntax
@@ -99,7 +104,7 @@ selectMissingThumbnails:
 SELECT MediaItem.*
 FROM MediaItem
 JOIN Source ON Source.id = MediaItem.sourceId
-WHERE Source.enabled = 1 AND MediaItem.thumbCachePath IS NULL
+WHERE Source.enabled = 1 AND MediaItem.trashedAt IS NULL AND MediaItem.thumbCachePath IS NULL
   -- Drive exposes a thumbnail URL the UI loads directly; trying to render that
   -- HTTPS string as a local file always failed and retried every refresh.
   AND (MediaItem.remoteThumbUrl IS NULL OR MediaItem.remoteThumbUrl NOT LIKE 'http%')
@@ -115,7 +120,7 @@ LIMIT :limit;
 selectMissingThumbnailsForSource:
 SELECT MediaItem.*
 FROM MediaItem
-WHERE MediaItem.sourceId = :sourceId AND MediaItem.thumbCachePath IS NULL
+WHERE MediaItem.sourceId = :sourceId AND MediaItem.trashedAt IS NULL AND MediaItem.thumbCachePath IS NULL
   AND (MediaItem.remoteThumbUrl IS NULL OR MediaItem.remoteThumbUrl NOT LIKE 'http%')
 ORDER BY MediaItem.dateTaken DESC
 LIMIT :limit;
@@ -124,7 +129,7 @@ countMissingThumbnails:
 SELECT COUNT(*)
 FROM MediaItem
 JOIN Source ON Source.id = MediaItem.sourceId
-WHERE Source.enabled = 1 AND MediaItem.thumbCachePath IS NULL
+WHERE Source.enabled = 1 AND MediaItem.trashedAt IS NULL AND MediaItem.thumbCachePath IS NULL
   AND (MediaItem.remoteThumbUrl IS NULL OR MediaItem.remoteThumbUrl NOT LIKE 'http%')
   AND Source.type NOT IN ('MEGA', 'NAS_ARCHIVE');
 
@@ -150,3 +155,20 @@ DELETE FROM MediaItem WHERE sourceId = ?;
 
 delete:
 DELETE FROM MediaItem WHERE id = ?;
+
+-- Soft-delete: hides the row from the timeline immediately without touching
+-- the real source copy. Idempotent on an already-trashed row.
+markTrashed:
+UPDATE MediaItem SET trashedAt = :trashedAt WHERE id = :id;
+
+-- Undo: makes the row live again. No-op if it was never trashed.
+restoreFromTrash:
+UPDATE MediaItem SET trashedAt = NULL WHERE id = ?;
+
+-- Settings > Trash list, most-recently-trashed first.
+selectTrashed:
+SELECT * FROM MediaItem WHERE trashedAt IS NOT NULL ORDER BY trashedAt DESC;
+
+-- Rows whose retention window has elapsed, for the daily purge sweep.
+selectExpiredTrash:
+SELECT * FROM MediaItem WHERE trashedAt IS NOT NULL AND trashedAt < :cutoff;

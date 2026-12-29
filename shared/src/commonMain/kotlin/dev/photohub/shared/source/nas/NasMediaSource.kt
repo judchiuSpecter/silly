@@ -210,6 +210,15 @@ class NasMediaSource(
      * recoverable: empty `.silly-trash` manually in QTS/File Station when
      * its contents are no longer wanted. Trashed files are dot-folders, so
      * the File Station listing already skips them.
+     *
+     * This is only ever reached through [dev.photohub.shared.data.PhotoActionsController.deleteForever],
+     * i.e. after Silly's own 24h Trash window has already elapsed (or the
+     * user chose "Delete forever" directly). The two layers are deliberately
+     * redundant rather than merged: Silly's Trash is the uniform, time-boxed
+     * undo surfaced in Settings -> Trash across every source, while
+     * `.silly-trash` is NAS-specific belt-and-braces that survives even a bug
+     * in the app's own bookkeeping, at the cost of needing a manual empty in
+     * File Station.
      */
     override suspend fun delete(item: RemoteMedia): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {

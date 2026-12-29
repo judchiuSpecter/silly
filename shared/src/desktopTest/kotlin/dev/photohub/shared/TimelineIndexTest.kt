@@ -30,6 +30,7 @@ class TimelineIndexTest {
         syncState = "INDEXED",
         remoteThumbUrl = null,
         indexedAt = 0,
+        trashedAt = null,
     )
 
     private fun sections(vararg counts: Int): List<TimelineSection> =
