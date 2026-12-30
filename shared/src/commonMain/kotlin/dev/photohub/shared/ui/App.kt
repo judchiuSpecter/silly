@@ -96,6 +96,14 @@ fun App(
     val sourceNames = remember(accountState.sources) {
         accountState.sources.associate { it.id to it.displayName }
     }
+    val sourceTypes = remember(accountState.sources) {
+        accountState.sources.associate { it.id to it.type }
+    }
+    // A badge for "this photo is backed up somewhere": the timeline's own
+    // rows are already deduped to one per contentHash, so whether a cloud
+    // copy also exists has to come from the repository's cross-source check
+    // rather than from state.items itself.
+    val syncedContentHashes = state.cloudBackedHashes
     val hasAnyMoveDestination = accountState.sources.any {
         it.canReceiveMoves && it.state == AccountsController.LinkState.LINKED
     }
@@ -341,6 +349,8 @@ fun App(
                                     onMoveSelected = { requestMove(it) },
                                     onEditSelected = { requestEdit(it) },
                                     sourceNames = sourceNames,
+                                    sourceTypes = sourceTypes,
+                                    syncedContentHashes = syncedContentHashes,
                                     canMove = hasAnyMoveDestination,
                                     canEdit = canEditItems(
                                         results.filter { item -> item.id in selectedIds },
@@ -363,6 +373,8 @@ fun App(
                                     onMoveSelected = { requestMove(it) },
                                     onEditSelected = { requestEdit(it) },
                                     sourceNames = sourceNames,
+                                    sourceTypes = sourceTypes,
+                                    syncedContentHashes = syncedContentHashes,
                                     canMove = hasAnyMoveDestination,
                                     canEdit = canEditItems(
                                         visibleItems.filter { item -> item.id in selectedIds },

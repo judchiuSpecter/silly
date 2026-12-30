@@ -416,7 +416,7 @@ class NasMediaSource(
         }
 
     private companion object {
-        const val THUMB_EDGE = 384
+        const val THUMB_EDGE = 480
         const val NAS_CONNECT_TIMEOUT_MS = 5_000L
         const val NAS_HANDSHAKE_TIMEOUT_MS = 15_000L
         const val NAS_THUMB_TIMEOUT_MS = 30_000L

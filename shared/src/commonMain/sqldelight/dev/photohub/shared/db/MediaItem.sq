@@ -62,6 +62,17 @@ SELECT thumbCachePath, originalCachePath FROM MediaItem;
 selectByHash:
 SELECT * FROM MediaItem WHERE contentHash = ?;
 
+-- Content hashes that exist on at least one cloud (non-local) source. The
+-- timeline collapses a locally-synced photo's cloud duplicate into a single
+-- row (MediaRepository.dedupe), so this is the only way to know "this photo
+-- is backed up somewhere" for the sync badge once that single row is all the
+-- UI sees.
+selectCloudBackedHashes:
+SELECT DISTINCT MediaItem.contentHash
+FROM MediaItem
+JOIN Source ON Source.id = MediaItem.sourceId
+WHERE Source.type != 'LOCAL' AND MediaItem.contentHash IS NOT NULL;
+
 countBySource:
 SELECT COUNT(*) FROM MediaItem WHERE sourceId = ?;
 

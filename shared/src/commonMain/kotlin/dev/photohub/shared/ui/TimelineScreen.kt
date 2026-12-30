@@ -40,6 +40,7 @@ import dev.photohub.shared.data.TimelineIndex
 import dev.photohub.shared.data.TimelineSection
 import dev.photohub.shared.data.groupByDay
 import dev.photohub.shared.db.MediaItem
+import dev.photohub.shared.model.SourceType
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.datetime.LocalDate
@@ -68,6 +69,10 @@ fun TimelineScreen(
     onMoveSelected: (List<MediaItem>) -> Unit = {},
     onEditSelected: (List<MediaItem>) -> Unit = {},
     sourceNames: Map<String, String> = emptyMap(),
+    /** Which source a tile's badge should show (nothing for local). */
+    sourceTypes: Map<String, SourceType> = emptyMap(),
+    /** contentHashes with a copy on at least one cloud source, for the "synced" dot. */
+    syncedContentHashes: Set<String> = emptySet(),
     canMove: Boolean = false,
     canEdit: Boolean = false,
     busy: Boolean = false,
@@ -110,7 +115,7 @@ fun TimelineScreen(
 
     Box(modifier.fillMaxSize()) {
         LazyVerticalGrid(
-            columns = GridCells.Adaptive(minSize = 108.dp),
+            columns = GridCells.Adaptive(minSize = 160.dp),
             state = gridState,
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(bottom = if (selectionMode) 76.dp else 0.dp),
@@ -149,6 +154,8 @@ fun TimelineScreen(
                             selected = media.id in selectedIds,
                             onToggleSelection = { toggle(media.id) },
                             onEnsureThumbnail = onEnsureThumbnail,
+                            sourceType = sourceTypes[media.sourceId],
+                            synced = media.contentHash in syncedContentHashes,
                         )
                     }
                 }
@@ -165,6 +172,8 @@ fun TimelineScreen(
                         selected = media.id in selectedIds,
                         onToggleSelection = { toggle(media.id) },
                         onEnsureThumbnail = onEnsureThumbnail,
+                        sourceType = sourceTypes[media.sourceId],
+                        synced = media.contentHash in syncedContentHashes,
                     )
                 }
             }

@@ -44,6 +44,8 @@ class TimelineController(
         val items: List<MediaItem> = emptyList(),
         val isRefreshing: Boolean = false,
         val error: String? = null,
+        /** Content hashes with a copy on at least one cloud source — drives the sync badge. */
+        val cloudBackedHashes: Set<String> = emptySet(),
     )
 
     private val _state = MutableStateFlow(State())
@@ -78,7 +80,7 @@ class TimelineController(
 
     /** Publishes whatever is already cached, without touching any source. */
     suspend fun loadCached() = withContext(Dispatchers.IO) {
-        _state.value = _state.value.copy(items = page(), error = null)
+        _state.value = _state.value.copy(items = page(), cloudBackedHashes = repository.cloudBackedHashes(), error = null)
     }
 
     /**
@@ -161,6 +163,7 @@ class TimelineController(
 
             _state.value = _state.value.copy(
                 items = page(),
+                cloudBackedHashes = repository.cloudBackedHashes(),
                 // Keep a local failure if there was one; otherwise report the clouds.
                 error = localError ?: cloudErrors.takeIf { it.isNotEmpty() }?.joinToString("; "),
             )
@@ -199,7 +202,7 @@ class TimelineController(
                 }
             },
         )
-        _state.value = _state.value.copy(items = page())
+        _state.value = _state.value.copy(items = page(), cloudBackedHashes = repository.cloudBackedHashes())
         stats
     }
 
@@ -236,7 +239,7 @@ class TimelineController(
     suspend fun retrySource(sourceId: String) = withContext(Dispatchers.IO) {
         val config = repository.sourceById(sourceId) ?: return@withContext
         syncOne(config, persistError = true)
-        _state.value = _state.value.copy(items = page())
+        _state.value = _state.value.copy(items = page(), cloudBackedHashes = repository.cloudBackedHashes())
     }
 
     /**

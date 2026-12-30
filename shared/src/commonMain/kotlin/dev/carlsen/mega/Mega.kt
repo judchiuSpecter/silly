@@ -106,6 +106,24 @@ class Mega(
     val userAgent: String = "kmp-mega",
     val maxConcurrentChunks: Int = 4,
 ) {
+    init {
+        // MEGA's event long-poll "wait" host (w.api.mega.co.nz, used by
+        // pollEvents below) only offers legacy non-forward-secret TLS_RSA_*
+        // cipher suites. The JDK (since 8u161/JDK 9, still true on 21)
+        // disables that whole family by default via the
+        // jdk.tls.disabledAlgorithms security property, so every poll cycle
+        // failed its handshake with "Received fatal alert: handshake_failure"
+        // and the poller spun in a tight error/backoff loop forever. That
+        // starved the shared session badly enough that unrelated requests on
+        // this same Mega instance (e.g. the HEIC repair loop) eventually
+        // stopped making progress too, until the process was restarted.
+        //
+        // Re-enabling TLS_RSA_* only widens what this JVM *can* negotiate;
+        // it does not weaken any connection where a stronger suite is also
+        // offered, since the client still prefers ECDHE suites first. Done
+        // once, idempotently, the first time a Mega client is built.
+        allowLegacyTlsRsaCipherSuites()
+    }
     // Sequence number
     private var sn: Long = 0
 
@@ -175,6 +193,41 @@ class Mega(
         val CONNECT_TIMEOUT = 5.toDuration(DurationUnit.SECONDS)
         val minSleepTime = 10.toDuration(DurationUnit.MILLISECONDS) // for retries
         val maxSleepTime = 5.toDuration(DurationUnit.SECONDS) // for retries
+
+        // MEGA's "-3"/"-4" ("try again" / rate limit) responses to the `cs`
+        // API are not transient network failures: they are MEGA explicitly
+        // saying to wait and retry later. Observed during the HEIC repair
+        // backfill, these needed much longer than the ~10s that RETRIES
+        // doublings of minSleepTime/maxSleepTime allow — exhausting that
+        // budget just threw into the caller's own immediate retry, which hit
+        // the same still-active rate limit again, over and over, for many
+        // minutes, invisibly (the per-attempt log line is megaLogger.d(),
+        // below the default INFO level). See apiRequest's dedicated backoff.
+        val rateLimitMinSleep = 1.toDuration(DurationUnit.SECONDS)
+        val rateLimitMaxSleep = 30.toDuration(DurationUnit.SECONDS)
+        const val RATE_LIMIT_RETRIES = 20
+
+        private var tlsRsaAllowed = false
+
+        /**
+         * Removes TLS_RSA_* from the JVM-wide jdk.tls.disabledAlgorithms
+         * security property, if present. See the class init block for why.
+         * No-op (and harmless) on platforms, such as Android/Conscrypt, that
+         * do not consult this Sun JSSE property.
+         */
+        private fun allowLegacyTlsRsaCipherSuites() {
+            if (tlsRsaAllowed) return
+            tlsRsaAllowed = true
+            runCatching {
+                val current = java.security.Security.getProperty("jdk.tls.disabledAlgorithms") ?: return
+                if (!current.contains("TLS_RSA_*")) return
+                val patched = current
+                    .replace("TLS_RSA_*, ", "")
+                    .replace(", TLS_RSA_*", "")
+                    .replace("TLS_RSA_*", "")
+                java.security.Security.setProperty("jdk.tls.disabledAlgorithms", patched)
+            }
+        }
     }
 
     /**
@@ -761,13 +814,39 @@ class Mega(
                 var result: String? = null
                 var lastError: Exception? = null
 
+                // MEGA's -3/-4 ("try again" / rate limit) responses mean the
+                // server is deliberately throttling this account, not that
+                // the request itself failed. They used to share the ordinary
+                // short min/maxSleepTime backoff and retry budget, which
+                // could burn through all `retries` attempts in well under a
+                // second of simulated delay and then surface as a generic
+                // failure to the caller — which in the HEIC repair backfill
+                // just retried the whole operation immediately, hitting the
+                // same still-active throttle again, for many minutes, with
+                // no visible log line (the per-attempt message is
+                // megaLogger.d(), below the default INFO level). Rate
+                // limiting now gets its own longer budget and backoff, and
+                // is logged at WARNING so a long throttled stretch is
+                // visible instead of looking like a silent stall.
+                var rateLimited = false
+                var rateLimitAttempt = 0
+
                 // Retry loop
-                for (i in 0..retries) {
+                for (i in 0..(retries + RATE_LIMIT_RETRIES)) {
                     try {
                         if (i > 0) {
-                            megaLogger.d("Retry API request $i/${retries}: ${lastError?.message}")
+                            if (rateLimited) {
+                                rateLimitAttempt++
+                                megaLogger.w(
+                                    "MEGA rate-limited this request (attempt $rateLimitAttempt/$RATE_LIMIT_RETRIES), " +
+                                        "backing off ${sleepTime.inWholeMilliseconds}ms: ${lastError?.message}",
+                                )
+                            } else {
+                                megaLogger.d("Retry API request $i/${retries}: ${lastError?.message}")
+                            }
                             delay(sleepTime)
-                            sleepTime = (sleepTime.inWholeMilliseconds * 2).coerceAtMost(maxSleepTime.inWholeMilliseconds).toDuration(DurationUnit.MILLISECONDS)
+                            val cap = if (rateLimited) rateLimitMaxSleep else maxSleepTime
+                            sleepTime = (sleepTime.inWholeMilliseconds * 2).coerceAtMost(cap.inWholeMilliseconds).toDuration(DurationUnit.MILLISECONDS)
                         }
 
                         var response: HttpResponse = httpClient.post(url) {
@@ -778,6 +857,7 @@ class Mega(
                         // Handle 402 Payment Required status with hashcash challenge
                         if (response.status.value == 402) {
                             sleepTime = minSleepTime
+                            rateLimited = false
                             val hashCashHeader = response.headers["X-Hashcash"]
                             if (hashCashHeader.isNullOrEmpty()) {
                                 continue
@@ -822,6 +902,14 @@ class Mega(
 
                         // Check for error messages in short responses
                         if (responseBody == "-3" || responseBody == "-4") {
+                            lastError = MegaException(
+                                if (responseBody == "-3") MegaError.EAGAIN.message else MegaError.ERATELIMIT.message,
+                                code = responseBody.toInt(),
+                            )
+                            if (!rateLimited) {
+                                rateLimited = true
+                                sleepTime = rateLimitMinSleep
+                            }
                             continue
                         }
                         if (responseBody.length < 6) {
@@ -845,8 +933,13 @@ class Mega(
                         break
                     } catch (e: Exception) {
                         lastError = e
-                        if (e is MegaException && e.code == MegaError.EAGAIN.code) {
+                        val code = (e as? MegaException)?.code
+                        if (code == MegaError.EAGAIN.code || code == MegaError.ERATELIMIT.code) {
                             // Only retry on certain errors
+                            if (!rateLimited) {
+                                rateLimited = true
+                                sleepTime = rateLimitMinSleep
+                            }
                             continue
                         }
                     }

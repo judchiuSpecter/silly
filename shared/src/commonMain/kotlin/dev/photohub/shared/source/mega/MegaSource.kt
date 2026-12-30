@@ -420,7 +420,7 @@ class MegaSource(
 
     private companion object {
         /** Matches ThumbnailStore's cache resolution; no point rendering larger. */
-        const val THUMB_EDGE = 384
+        const val THUMB_EDGE = 480
 
         /** Above this, a video thumbnail would cost more bandwidth than it's worth. */
         const val MAX_VIDEO_THUMB_BYTES = 50L * 1024 * 1024

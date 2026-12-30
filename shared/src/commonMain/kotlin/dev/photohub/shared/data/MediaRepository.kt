@@ -55,6 +55,15 @@ class MediaRepository(private val db: PhotoHubDatabase) {
                 .thenBy { it.id },
         )
 
+    /**
+     * Content hashes with a copy on at least one cloud source. The timeline's
+     * own rows have already been deduped down to one per hash
+     * ([timelinePage]), so this is how the UI still knows a given photo is
+     * backed up somewhere besides its local copy.
+     */
+    fun cloudBackedHashes(): Set<String> =
+        db.mediaItemQueries.selectCloudBackedHashes().executeAsList().filterNotNull().toSet()
+
     fun itemById(id: String): DbMediaItem? =
         db.mediaItemQueries.selectById(id).executeAsOneOrNull()
 
