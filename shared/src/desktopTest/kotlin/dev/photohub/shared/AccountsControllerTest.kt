@@ -12,6 +12,7 @@ import dev.photohub.shared.auth.RedirectResult
 import dev.photohub.shared.data.AccountsController
 import dev.photohub.shared.data.AccountsController.LinkState
 import dev.photohub.shared.data.MediaRepository
+import dev.photohub.shared.data.UploadManager
 import dev.photohub.shared.data.UploadTarget
 import dev.photohub.shared.db.PhotoHubDatabase
 import dev.photohub.shared.model.SourceConfig
@@ -124,10 +125,10 @@ class AccountsControllerTest {
         val nas: FakeNasAccounts = FakeNasAccounts(),
     )
 
-    private fun repo(): MediaRepository {
+    private fun db(): PhotoHubDatabase {
         val driver = JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY)
         PhotoHubDatabase.Schema.create(driver)
-        return MediaRepository(PhotoHubDatabase(driver))
+        return PhotoHubDatabase(driver)
     }
 
     private fun sourceIds(vararg ids: String): () -> String = ids.iterator()::next
@@ -136,7 +137,8 @@ class AccountsControllerTest {
         clientId: String = "cid.apps.googleusercontent.com",
         tokenBody: String = """{"access_token":"at","refresh_token":"rt","expires_in":3600}""",
         redirect: RedirectResult = RedirectResult("code", "fixed", null),
-        repository: MediaRepository = repo(),
+        database: PhotoHubDatabase = db(),
+        repository: MediaRepository = MediaRepository(database),
         generateSourceId: () -> String = sourceIds("google_drive_test"),
         aboutBody: () -> String = { GOOD_ABOUT },
     ): Harness {
@@ -174,12 +176,14 @@ class AccountsControllerTest {
         )
         val megas = FakeMegaAccounts()
         val nas = FakeNasAccounts()
+        val uploads = UploadManager(database, now = { 0L })
         val controller = AccountsController(
             repository = repository,
             drives = factory,
             megas = megas,
             nas = nas,
             oauthConfig = config,
+            uploads = uploads,
             generateSourceId = generateSourceId,
         )
         return Harness(controller, repository, store, megas, nas)

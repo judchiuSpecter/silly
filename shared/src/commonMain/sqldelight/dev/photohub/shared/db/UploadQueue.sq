@@ -32,6 +32,11 @@ SELECT * FROM UploadQueue WHERE id = ?;
 countByState:
 SELECT COUNT(*) FROM UploadQueue WHERE state = ?;
 
+-- Scoped to one target, for the sources screen's "is it syncing / how much is
+-- left" status, which cares about a single cloud account, not the whole queue.
+countByStateForTarget:
+SELECT COUNT(*) FROM UploadQueue WHERE targetSourceId = ? AND state = ?;
+
 enqueue:
 INSERT OR IGNORE INTO UploadQueue(
     id, localPath, sha256, sizeBytes, targetSourceId, targetRemotePath,

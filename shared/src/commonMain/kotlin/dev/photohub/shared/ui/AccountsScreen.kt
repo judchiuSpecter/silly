@@ -47,6 +47,7 @@ import dev.photohub.shared.data.AccountsController.SourceAccount
 import dev.photohub.shared.data.ArchiveController
 import dev.photohub.shared.data.ThemeMode
 import dev.photohub.shared.model.SourceType
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.time.Clock
 
@@ -86,6 +87,17 @@ fun AccountsScreen(
         // Quota is a live, account-wide number: fetch only while this screen is
         // open, not as part of the timeline sync.
         controller.refreshQuotas()
+    }
+
+    // The upload queue drains on a background worker this screen does not
+    // own, so its counts need their own poll to move while "Sync now" (or the
+    // periodic worker) is running — refresh() alone only reacts to actions
+    // taken from this screen.
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(2_000)
+            controller.refresh()
+        }
     }
 
     Column(
@@ -431,6 +443,9 @@ private fun SourceCard(
                             }
                         }
                     }
+                    if (account.isUploadTarget) {
+                        SyncStatusRow(account.queueStatus)
+                    }
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -686,6 +701,39 @@ private fun CloudCleanupCard() {
             for (step in steps) {
                 Text(step, style = MaterialTheme.typography.bodyMedium)
             }
+        }
+    }
+}
+
+/**
+ * "Is it syncing right now, and how much is left" for the current Local
+ * Photo Sync target. Pure counts rather than a spinner: on Android the
+ * worker can be running while this screen is not even open, so the number
+ * itself — not an animation only visible while watched — is what tells the
+ * user it did something.
+ */
+@Composable
+private fun SyncStatusRow(status: dev.photohub.shared.data.UploadManager.QueueStatus) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        if (status.isSyncing) {
+            CircularProgressIndicator(Modifier.size(16.dp))
+            Text(
+                "  Syncing ${status.queued} photo${if (status.queued == 1L) "" else "s"}…",
+                style = MaterialTheme.typography.bodySmall,
+            )
+        } else {
+            Text(
+                "Up to date",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        if (status.failed > 0) {
+            Text(
+                "  ·  ${status.failed} failed",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
         }
     }
 }

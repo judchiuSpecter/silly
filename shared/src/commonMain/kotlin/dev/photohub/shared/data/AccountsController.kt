@@ -35,6 +35,7 @@ class AccountsController(
     private val megas: MegaAccounts,
     private val nas: NasAccounts,
     private val oauthConfig: GoogleOAuthConfig,
+    private val uploads: UploadManager,
     private val scheduler: BackgroundScheduler = BackgroundScheduler(),
     /** Overridable so tests can use predictable ids. */
     private val generateSourceId: () -> String = { newDriveSourceId() },
@@ -77,6 +78,8 @@ class AccountsController(
          * source at any time. Cleared by [retrySource].
          */
         val syncError: String? = null,
+        /** Queued/running/failed camera-upload counts, non-zero only for the upload target. */
+        val queueStatus: UploadManager.QueueStatus = UploadManager.QueueStatus(),
     )
 
     data class State(
@@ -499,6 +502,7 @@ class AccountsController(
                 quota = quotas[source.id],
                 error = errors[source.id],
                 syncError = source.lastSyncError,
+                queueStatus = if (source.isUploadTarget) uploads.queueStatus(source.id) else UploadManager.QueueStatus(),
             )
         }.toMutableList()
 

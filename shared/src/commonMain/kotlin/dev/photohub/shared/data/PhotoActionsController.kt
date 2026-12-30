@@ -11,6 +11,7 @@ import dev.photohub.shared.source.MediaSource
 import dev.photohub.shared.source.SourceRegistry
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -70,7 +71,16 @@ class PhotoActionsController(
     // Deletes and moves touch remote originals and can take minutes. They must
     // outlive the composable that started them — a dialog dismiss or rotation
     // used to cancel the job mid-batch and leave the source copy behind.
-    private val actionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    //
+    // The handler is a last resort: every known failure path already reports
+    // through [State.message], but a source implementation that throws
+    // instead of returning Result.failure would otherwise crash the whole
+    // app from a background dispatcher with no UI feedback at all.
+    private val crashGuard = CoroutineExceptionHandler { _, t ->
+        lastMessage = t.message
+        _state.value = State(message = "Action failed: ${t.message ?: t::class.simpleName}")
+    }
+    private val actionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + crashGuard)
     private var actionJob: Job? = null
 
     /** Starts a delete outside Compose's scope; ignored if one is already running. */

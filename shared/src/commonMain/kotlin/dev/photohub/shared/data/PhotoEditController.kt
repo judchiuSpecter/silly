@@ -10,6 +10,7 @@ import dev.photohub.shared.platform.fileSystem
 import dev.photohub.shared.platform.renderEditedImage
 import dev.photohub.shared.platform.sha256OfFile
 import dev.photohub.shared.source.SourceRegistry
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -68,7 +69,14 @@ class PhotoEditController(
 
     // Edits touch remote originals and can take minutes for large HEIC files.
     // They must outlive the dialog that started them.
-    private val actionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    //
+    // Last-resort guard: a source throwing instead of returning
+    // Result.failure would otherwise crash the app from a background
+    // dispatcher with no UI feedback at all.
+    private val crashGuard = CoroutineExceptionHandler { _, t ->
+        _state.value = State(message = "Edit failed: ${t.message ?: t::class.simpleName}")
+    }
+    private val actionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + crashGuard)
     private var actionJob: Job? = null
     private var estimateJob: Job? = null
 

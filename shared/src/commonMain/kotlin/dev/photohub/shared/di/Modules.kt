@@ -81,7 +81,7 @@ val sharedModule = module {
     }
     single { PhotoActionsController(get(), get()) }
     single { PhotoEditController(get(), get()) }
-    single { AccountsController(get(), get(), get(), get(), get()) }
+    single { AccountsController(get(), get(), get(), get(), get(), get()) }
     single { ArchiveController(get(), get(), get(), get(), get()) }
     single { CameraUploadScanner(get(), get(), get()) }
 

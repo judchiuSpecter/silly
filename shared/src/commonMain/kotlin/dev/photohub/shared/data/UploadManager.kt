@@ -208,6 +208,27 @@ class UploadManager(
     fun countByState(state: String): Long =
         db.uploadQueueQueries.countByState(state).executeAsOne()
 
+    /**
+     * Queue counts for one cloud target, for the sources screen's sync status.
+     *
+     * RUNNING is folded into [QueueStatus.queued] rather than given its own
+     * field: with [runMutex] there is at most one RUNNING row across the whole
+     * app at a time, and the card only needs "is work still outstanding", not
+     * which single item is mid-upload.
+     */
+    fun queueStatus(targetSourceId: String): QueueStatus = QueueStatus(
+        queued = db.uploadQueueQueries.countByStateForTarget(targetSourceId, "QUEUED").executeAsOne() +
+            db.uploadQueueQueries.countByStateForTarget(targetSourceId, "RUNNING").executeAsOne(),
+        failed = db.uploadQueueQueries.countByStateForTarget(targetSourceId, "FAILED").executeAsOne(),
+    )
+
+    data class QueueStatus(
+        val queued: Long = 0,
+        val failed: Long = 0,
+    ) {
+        val isSyncing: Boolean get() = queued > 0
+    }
+
     /** True when this content already reached the cloud. */
     private fun isAlreadyUploaded(sha256: String, targetSourceId: String): Boolean =
         db.uploadQueueQueries.selectDoneByHash(sha256, targetSourceId).executeAsOneOrNull() != null
