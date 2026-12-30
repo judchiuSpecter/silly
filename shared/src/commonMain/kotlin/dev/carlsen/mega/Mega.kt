@@ -377,8 +377,20 @@ class Mega(
      * @param node The node whose children are to be retrieved.
      * @return A list of child nodes of the specified node.
      */
-    fun getChildren(node: Node): List<Node> {
-        return node.getChildren()
+    suspend fun getChildren(node: Node): List<Node> {
+        // node.getChildren() used to be read directly off the live Node,
+        // completely unlocked - the same class of bug as the two already
+        // fixed in getNodeByHash/processDeleteNode, except here the writer
+        // side (addFSNode's parent.removeChild()/addChild()) mutates that
+        // exact MutableList under fileSystem.mutex on every single add/update
+        // event pollEvents() receives (including echoes of our own uploads
+        // and deletes). Callers like updateDateManifestForEdit() and the
+        // upload-dedup check in MegaUploadTarget call this on every single
+        // repair/upload iteration, so this was racing pollEvents() on every
+        // item - a strong candidate for nodes spuriously vanishing/duplicating
+        // during bulk operations. fileSystem.getChildren() already does this
+        // correctly under lock; route through it instead of the raw node.
+        return fileSystem.getChildren(node)
     }
 
     /**
