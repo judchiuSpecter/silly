@@ -407,7 +407,7 @@ class MegaSource(
         }
     }
 
-    private fun nodeFor(hash: String): Node =
+    private suspend fun nodeFor(hash: String): Node =
         account.mega.getNodeByHash(hash)
             ?: error("MEGA node $hash is no longer available")
 

@@ -359,8 +359,16 @@ class Mega(
      * @param hash The hash of the node to retrieve.
      * @return The node corresponding to the given hash, or null if no such node exists.
      */
-    fun getNodeByHash(hash: String): Node? {
-        return fileSystem.lookup[hash]
+    suspend fun getNodeByHash(hash: String): Node? {
+        // fileSystem.lookup is a plain HashMap mutated under fileSystem.mutex
+        // by pollEvents()'s background add/update/delete handlers (which fire
+        // for our own uploads/deletes as MEGA echoes them back). Reading it
+        // without that same lock is a data race on the map's internal
+        // structure, not just a staleness risk: during a loop of many
+        // uploads+deletes sharing one parent folder, concurrent poll events
+        // landed mid-lookup and surfaced as every later call spuriously
+        // throwing "node not found", not just this one.
+        return fileSystem.hashLookup(hash)
     }
 
     /**
