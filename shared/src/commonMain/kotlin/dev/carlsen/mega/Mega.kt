@@ -678,18 +678,26 @@ class Mega(
             
             chunkIds.chunked(maxConcurrentChunks).forEach { batch ->
                 cancellationToken.throwIfCancellationRequested()
-                
-                // Read, encrypt, and upload in parallel pipeline
+
+                // Read every chunk in this batch sequentially and in id order
+                // first: fileInputSource is a single forward-only stream, so
+                // launching the reads themselves inside concurrent coroutines
+                // (as a previous version of this code did) let the dispatcher
+                // interleave them in whatever order it scheduled, handing
+                // chunk N's bytes to chunk M's upload. That silently wrote
+                // permuted chunks to MEGA with no error anywhere — the read
+                // succeeds, the upload succeeds, only the resulting file is
+                // scrambled. Keeping the read on this single coroutine, then
+                // fanning the encrypt+upload step out in parallel, preserves
+                // correctness while keeping the network parallelism.
+                val chunks = batch.map { id ->
+                    val (_, chunkSize) = upload.chunkLocation(id)
+                    id to readMutex.withLock { fileInputSource.readByteArray(chunkSize) }
+                }
+
                 val uploadedSizes = coroutineScope {
-                    batch.map { id ->
+                    chunks.map { (id, chunk) ->
                         async(Dispatchers.IO) {
-                            // Read chunk (synchronized access to Source)
-                            val (_, chunkSize) = upload.chunkLocation(id)
-                            val chunk = readMutex.withLock {
-                                fileInputSource.readByteArray(chunkSize)
-                            }
-                            
-                            // Encrypt and upload (happens in parallel across chunks)
                             upload.uploadChunk(id, chunk)
                             chunk.size.toLong()
                         }
