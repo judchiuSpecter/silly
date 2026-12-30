@@ -3,12 +3,14 @@ package dev.photohub.shared.source.mega
 import dev.carlsen.mega.model.Node
 import dev.carlsen.mega.util.CancellationToken
 import dev.photohub.shared.auth.MegaAccountFactory.Account
+import dev.photohub.shared.model.EditedMedia
 import dev.photohub.shared.model.RemoteMedia
 import dev.photohub.shared.model.SourceConfig
 import dev.photohub.shared.platform.cacheDir
 import dev.photohub.shared.platform.fileSize
 import dev.photohub.shared.platform.fileSystem
 import dev.photohub.shared.platform.renderThumbnail
+import dev.photohub.shared.platform.sha256OfFile
 import dev.photohub.shared.source.MediaPage
 import dev.photohub.shared.source.MediaSource
 import dev.photohub.shared.source.MediaTypes
@@ -37,6 +39,7 @@ class MegaSource(
 
     override val canUpload: Boolean get() = true
     override val canDelete: Boolean get() = true
+    override val canEdit: Boolean get() = true
 
     /** Called only after the caller has verified a copy elsewhere. */
     override suspend fun delete(item: RemoteMedia): Result<Unit> = runCatching {
@@ -120,30 +123,103 @@ class MegaSource(
      * The full download is unavoidable with this SDK; the important part is that
      * only the compact render is kept in the thumbnail cache, and the temporary
      * original is deleted even when decoding fails.
+     *
+     * A node freshly rendered this way also has its thumbnail attached back to
+     * MEGA as a resident `fa` attribute (best-effort — a failure here must not
+     * fail the thumbnail fetch itself), so the next read of the same node, from
+     * this app or another MEGA client, can skip the full download entirely. See
+     * [dev.carlsen.mega.Mega.attachThumbnail]/[dev.carlsen.mega.Mega.fetchThumbnail].
      */
     override suspend fun fetchThumbnail(item: RemoteMedia, target: Path): Result<Path> =
         runCatching {
+            val node = nodeFor(item.remoteId)
+            target.parent?.let { fileSystem.createDirectories(it) }
+
+            // If a resident thumbnail attribute is already attached to this
+            // node (written by a prior backfill/upload), fetch it directly
+            // instead of downloading the whole original — the same shortcut
+            // Drive's thumbnailLink and NAS's File Station give us.
+            if (node.fileAttrString?.contains("0*") == true) {
+                val resident = runCatching { account.mega.fetchThumbnail(node) }.getOrNull()
+                if (resident != null) {
+                    fileSystem.write(target) { write(resident) }
+                    return@runCatching target
+                }
+            }
+
             // Rendering a thumbnail means downloading the whole node with this
             // SDK. Large videos are common on MEGA and would turn a background
             // refresh into a multi-gigabyte transfer, so skip them explicitly.
             if (item.isVideo && item.sizeBytes > MAX_VIDEO_THUMB_BYTES) {
                 error("Video ${item.displayName} is too large to thumbnail")
             }
-            val node = nodeFor(item.remoteId)
-            target.parent?.let { fileSystem.createDirectories(it) }
             val raw = target.parent?.resolve("${target.name}.original")
                 ?: error("Thumbnail path has no parent directory")
 
             try {
                 downloadNode(node, raw) { }
-                if (!renderThumbnail(raw.toString(), target, THUMB_EDGE)) {
+                // The whole original was just downloaded, so a HEIC file with
+                // no small embedded preview is worth fully decoding here: the
+                // expensive part (the download) already happened.
+                if (!renderThumbnail(raw.toString(), target, THUMB_EDGE, allowFullHeicFallback = true)) {
                     error("Could not render a MEGA thumbnail for ${item.displayName}")
+                }
+                runCatching {
+                    val bytes = fileSystem.read(target) { readByteArray() }
+                    account.mega.attachThumbnail(node, bytes)
                 }
                 target
             } finally {
                 runCatching { fileSystem.delete(raw) }
             }
         }
+
+    /**
+     * One-off prototype: downloads [remoteId], renders a thumbnail exactly
+     * like [fetchThumbnail] does, then attaches it to the MEGA node itself
+     * via `Mega.attachThumbnail()` so it becomes resident server-side (same
+     * model as Drive's `thumbnailLink` / NAS's File Station thumbnails).
+     *
+     * Not wired into the normal sync path yet — this exists only to verify
+     * the write path (encrypt → ufa → pfa) actually works against a real
+     * MEGA account before using it in the bulk backfill.
+     */
+    /**
+     * One-off prototype: fetches [remoteId]'s resident thumbnail attribute
+     * via [dev.carlsen.mega.Mega.fetchThumbnail] (the read path) and writes
+     * the decrypted bytes to the cache dir, to verify end-to-end that what
+     * comes back is a valid, readable JPEG without downloading the original.
+     */
+    suspend fun fetchThumbnailForTest(remoteId: String): Result<String> = runCatching {
+        val node = nodeFor(remoteId)
+        val bytes = account.mega.fetchThumbnail(node)
+            ?: error("No resident thumbnail attribute on node $remoteId (fa=${node.fileAttrString})")
+        val cache = cacheDir
+        fileSystem.createDirectories(cache)
+        val out = cache.resolve("$remoteId.fetched.jpg")
+        fileSystem.write(out) { write(bytes) }
+        "fetched ${bytes.size} bytes from node ${node.hash}, wrote to $out"
+    }
+
+    suspend fun attachThumbnailForTest(remoteId: String): Result<String> = runCatching {
+        val node = nodeFor(remoteId)
+        val cache = cacheDir
+        fileSystem.createDirectories(cache)
+        val raw = cache.resolve("$remoteId.original")
+        val thumb = cache.resolve("$remoteId.thumb.jpg")
+        try {
+            downloadNode(node, raw) { }
+            if (!renderThumbnail(raw.toString(), thumb, THUMB_EDGE, allowFullHeicFallback = true)) {
+                error("Could not render a thumbnail for $remoteId")
+            }
+            val bytes = fileSystem.read(thumb) { readByteArray() }
+            account.mega.attachThumbnail(node, bytes)
+            "attached ${bytes.size} bytes to node ${node.hash} (fa=${node.fileAttrString})"
+        } finally {
+            runCatching { fileSystem.delete(raw) }
+            runCatching { fileSystem.delete(thumb) }
+        }
+    }
 
     override suspend fun downloadOriginal(
         item: RemoteMedia,
@@ -185,6 +261,133 @@ class MegaSource(
     }
 
     /**
+     * Replaces a MEGA file with the edited JPEG in the same folder.
+     *
+     * MEGA has no in-place byte update, so the new node is uploaded first, read
+     * back and hashed, then the date manifest is rewritten, and only then is the
+     * old node destroyed.
+     */
+    override suspend fun replaceEdited(
+        item: RemoteMedia,
+        edited: EditedMedia,
+        onProgress: (Float) -> Unit,
+    ): Result<RemoteMedia> = runCatching {
+        val old = nodeFor(item.remoteId)
+        val parent = old.parent ?: error("MEGA node ${item.remoteId} has no parent folder")
+        val expectedHash = edited.contentHash?.takeIf { it.isNotBlank() }
+            ?: sha256OfFile(edited.localPath)
+            ?: error("Cannot hash edited file ${edited.localPath}")
+
+        // Not MegaUploadTarget.upload: that derives the name from the temp path
+        // (UUID.jpg) and dedupes by name/size, neither of which applies to an edit.
+        val source = SystemFileSystem.source(KxPath(edited.localPath)).buffered()
+        val new = account.mega.uploadFile(
+            destNode = parent,
+            name = edited.displayName,
+            fileSize = edited.sizeBytes,
+            fileInputSource = source,
+            cancellationToken = CancellationToken.default(),
+            onProgress = { bytes, total ->
+                if (total > 0) onProgress((bytes.toFloat() / total).coerceIn(0f, 1f))
+            },
+        )
+
+        try {
+            verifyUploaded(new, expectedHash)
+            updateDateManifestForEdit(new.hash, edited.displayName, edited.dateTakenEpochMs)
+        } catch (t: Throwable) {
+            // The original is untouched: only the new copy is rolled back.
+            runCatching { account.mega.delete(new, destroy = true) }
+            throw t
+        }
+
+        // Both copies exist up to here; destroying the original is the point of
+        // no return. If that fails, remove the new copy and keep the old one.
+        runCatching { account.mega.delete(old, destroy = true) }
+            .onFailure { runCatching { account.mega.delete(new, destroy = true) } }
+            .getOrThrow()
+        onProgress(1f)
+
+        RemoteMedia(
+            remoteId = new.hash,
+            displayName = edited.displayName,
+            mimeType = edited.mimeType,
+            isVideo = false,
+            sizeBytes = edited.sizeBytes,
+            dateTakenEpochMs = edited.dateTakenEpochMs,
+            width = edited.width,
+            height = edited.height,
+            thumbnailUrl = null,
+            contentHash = edited.contentHash,
+        )
+    }
+
+    /** Reads an uploaded node back and compares its SHA-256 with the local bytes. */
+    private suspend fun verifyUploaded(node: Node, expectedHash: String) {
+        val dir = cacheDir / "edit-verify"
+        fileSystem.createDirectories(dir)
+        val temp = dir / "${node.hash}.bin"
+        try {
+            downloadNode(node, temp) {}
+            val actual = sha256OfFile(temp.toString())
+            if (actual == null || !actual.equals(expectedHash, ignoreCase = true)) {
+                error("Uploaded MEGA node ${node.hash} failed byte verification")
+            }
+        } finally {
+            runCatching { fileSystem.delete(temp) }
+        }
+    }
+
+    /**
+     * Merges the edited file's capture date into `PhotoHub/photohub-dates.json`
+     * (name-keyed, plus an id-keyed entry), so a later listing keeps the
+     * original date instead of the edit's upload time.
+     */
+    private suspend fun updateDateManifestForEdit(
+        newHash: String,
+        displayName: String,
+        dateTakenEpochMs: Long,
+    ) {
+        val root = account.mega.getFileSystem().root ?: error("MEGA root is unavailable")
+        val folder = account.mega.getChildren(root)
+            .firstOrNull { it.isFolder && it.name == MEGA_DATE_MANIFEST_FOLDER }
+            ?: account.mega.createDir(MEGA_DATE_MANIFEST_FOLDER, root)
+        val existing = account.mega.getChildren(folder)
+            .firstOrNull { it.isFile && it.name == MEGA_DATE_MANIFEST_NAME }
+        val dir = cacheDir / "mega-dates"
+        fileSystem.createDirectories(dir)
+        val current = existing?.let { node ->
+            val tmp = dir / "$newHash-read.json"
+            try {
+                downloadNode(node, tmp) {}
+                parseMegaDateManifest(fileSystem.read(tmp) { readUtf8() })
+            } finally {
+                runCatching { fileSystem.delete(tmp) }
+            }
+        } ?: emptyMap()
+        val merged = current +
+            (displayName to dateTakenEpochMs) +
+            ("id:$newHash" to dateTakenEpochMs)
+        if (merged == current) return
+
+        existing?.let { account.mega.delete(it, destroy = true) }
+        val tmp = dir / "$newHash-$MEGA_DATE_MANIFEST_NAME"
+        try {
+            fileSystem.write(tmp) { writeUtf8(serializeMegaDateManifest(merged)) }
+            val source = SystemFileSystem.source(KxPath(tmp.toString())).buffered()
+            account.mega.uploadFile(
+                destNode = folder,
+                name = MEGA_DATE_MANIFEST_NAME,
+                fileSize = fileSize(tmp.toString()) ?: 0L,
+                fileInputSource = source,
+                cancellationToken = CancellationToken.default(),
+            ) { _, _ -> }
+        } finally {
+            runCatching { fileSystem.delete(tmp) }
+        }
+    }
+
+    /**
      * Downloads the date-manifest sidecar, if the account has one. Any failure
      * yields an empty manifest: dates are a nicety, never a reason to fail a
      * listing that otherwise worked.
@@ -204,7 +407,7 @@ class MegaSource(
         }
     }
 
-    private fun nodeFor(hash: String): Node =
+    private suspend fun nodeFor(hash: String): Node =
         account.mega.getNodeByHash(hash)
             ?: error("MEGA node $hash is no longer available")
 
@@ -217,7 +420,7 @@ class MegaSource(
 
     private companion object {
         /** Matches ThumbnailStore's cache resolution; no point rendering larger. */
-        const val THUMB_EDGE = 384
+        const val THUMB_EDGE = 480
 
         /** Above this, a video thumbnail would cost more bandwidth than it's worth. */
         const val MAX_VIDEO_THUMB_BYTES = 50L * 1024 * 1024

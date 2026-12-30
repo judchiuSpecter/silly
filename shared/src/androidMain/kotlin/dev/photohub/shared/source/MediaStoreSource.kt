@@ -9,11 +9,13 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import dev.photohub.shared.model.EditedMedia
 import dev.photohub.shared.model.LocalSourceConfig
 import dev.photohub.shared.model.RemoteMedia
 import dev.photohub.shared.model.SourceConfig
 import dev.photohub.shared.platform.AndroidPlatform
 import dev.photohub.shared.platform.fileSystem
+import dev.photohub.shared.platform.sha256OfFile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -40,6 +42,7 @@ class MediaStoreSource(
     /** Writable only for explicit Archive actions, never for camera uploads. */
     override val canUpload: Boolean get() = true
     override val canDelete: Boolean get() = true
+    override val canEdit: Boolean get() = true
 
     override suspend fun list(cursor: String?): Result<MediaPage> =
         withContext(Dispatchers.IO) {
@@ -280,6 +283,84 @@ class MediaStoreSource(
     /** Uses Android's own consent dialog on modern versions before deleting. */
     override suspend fun delete(item: RemoteMedia): Result<Unit> =
         AndroidPlatform.requestMediaDelete(listOf(deleteUri(item)))
+
+    /**
+     * Replaces a photo in place with the rendered JPEG, keeping its capture date
+     * and MediaStore id. The edited file is verified through the same content URI
+     * before the metadata is committed.
+     */
+    override suspend fun replaceEdited(
+        item: RemoteMedia,
+        edited: EditedMedia,
+        onProgress: (Float) -> Unit,
+    ): Result<RemoteMedia> {
+        val uri = editUri(item)
+        val consent = AndroidPlatform.requestMediaWrite(listOf(uri))
+        if (consent.isFailure) {
+            return Result.failure(
+                consent.exceptionOrNull() ?: IllegalStateException("Write was not granted"),
+            )
+        }
+
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                val resolver = AndroidPlatform.appContext.contentResolver
+                val source = File(edited.localPath)
+                require(source.isFile) { "Edited file is missing: ${edited.displayName}" }
+                val expectedHash = edited.contentHash
+                    ?: error("Edited file has no content hash")
+
+                onProgress(0.25f)
+                source.inputStream().use { input ->
+                    val output = resolver.openOutputStream(uri)
+                        ?: error("Cannot open MediaStore output for ${edited.displayName}")
+                    output.use { input.copyTo(it) }
+                }
+                onProgress(0.6f)
+
+                // Hash the URI we just wrote, not the cache file: MediaStore is
+                // the source of truth the index will read back.
+                val actualHash = sha256OfFile(uri.toString())
+                require(actualHash == expectedHash) { "Edited file failed verification" }
+
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, edited.displayName)
+                    put(MediaStore.MediaColumns.MIME_TYPE, edited.mimeType)
+                    put(MediaStore.MediaColumns.WIDTH, edited.width)
+                    put(MediaStore.MediaColumns.HEIGHT, edited.height)
+                    put(MediaStore.MediaColumns.DATE_TAKEN, edited.dateTakenEpochMs)
+                    // MediaStore stores DATE_MODIFIED in seconds, unlike DATE_TAKEN.
+                    put(MediaStore.MediaColumns.DATE_MODIFIED, edited.dateTakenEpochMs / 1000)
+                }
+                resolver.update(uri, values, null, null)
+                onProgress(1f)
+
+                RemoteMedia(
+                    remoteId = item.remoteId,
+                    displayName = edited.displayName,
+                    mimeType = edited.mimeType,
+                    isVideo = false,
+                    sizeBytes = edited.sizeBytes,
+                    dateTakenEpochMs = edited.dateTakenEpochMs,
+                    width = edited.width,
+                    height = edited.height,
+                    thumbnailUrl = uri.toString(),
+                    contentHash = edited.contentHash,
+                )
+            }
+        }
+    }
+
+    /**
+     * MediaStore.createWriteRequest also needs a concrete media URI. Edited
+     * output is always a JPEG, so this uses the Images collection even when the
+     * previous item was another image type.
+     */
+    private fun editUri(item: RemoteMedia): Uri {
+        val id = item.remoteId.toLongOrNull()
+            ?: error("Local media id ${item.remoteId} is not a MediaStore id")
+        return ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+    }
 
     /**
      * MediaStore.createDeleteRequest rejects the generic Files URI with

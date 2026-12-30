@@ -217,7 +217,7 @@ class PhotoActionsControllerTest {
     )
 
     @Test
-    fun deleteRemovesTheSourceCopyAndTheIndexRow() = runTest {
+    fun deleteSoftDeletesWithoutTouchingTheSource() = runTest {
         val source = FakeSource(config("src"))
         val h = harness(source, FakeSource(config("dst")))
         h.insertItem()
@@ -225,19 +225,83 @@ class PhotoActionsControllerTest {
         val outcome = h.controller.delete(listOf(h.item())).getOrThrow()
 
         assertEquals(1, outcome.succeeded)
+        assertTrue(source.deletedIds.isEmpty(), "delete() must not call the real source.delete()")
+        val row = h.repository.itemById("src:1")
+        assertNotNull(row, "the row stays, only hidden, until the retention window elapses")
+        assertNotNull(row.trashedAt)
+    }
+
+    @Test
+    fun deleteForeverRemovesTheSourceCopyAndTheIndexRow() = runTest {
+        val source = FakeSource(config("src"))
+        val h = harness(source, FakeSource(config("dst")))
+        h.insertItem()
+
+        val outcome = h.controller.deleteForever(listOf(h.item())).getOrThrow()
+
+        assertEquals(1, outcome.succeeded)
         assertEquals(listOf("src-id"), source.deletedIds)
         assertNull(h.repository.itemById("src:1"))
     }
 
     @Test
-    fun failedDeleteKeepsTheIndexRowForARetry() = runTest {
+    fun failedDeleteForeverKeepsTheIndexRowForARetry() = runTest {
         val source = FakeSource(config("src"), deleteFails = true)
         val h = harness(source, FakeSource(config("dst")))
         h.insertItem()
 
-        val outcome = h.controller.delete(listOf(h.item())).getOrThrow()
+        val outcome = h.controller.deleteForever(listOf(h.item())).getOrThrow()
 
         assertEquals(1, outcome.failed)
+        assertTrue(source.deletedIds.isEmpty())
+        assertNotNull(h.repository.itemById("src:1"))
+    }
+
+    @Test
+    fun restoreClearsTrashedAtAndBringsTheItemBack() = runTest {
+        val source = FakeSource(config("src"))
+        val h = harness(source, FakeSource(config("dst")))
+        h.insertItem()
+        h.controller.delete(listOf(h.item())).getOrThrow()
+        assertNotNull(h.item().trashedAt)
+
+        h.controller.restore(h.item())
+
+        assertNull(h.item().trashedAt)
+        assertTrue(source.deletedIds.isEmpty())
+    }
+
+    @Test
+    fun purgeExpiredOnlyDeletesItemsPastTheRetentionWindow() = runTest {
+        val source = FakeSource(config("src"))
+        val h = harness(source, FakeSource(config("dst")))
+        h.insertItem(id = "src:1")
+        h.insertItem(id = "src:2")
+
+        val now = kotlin.time.Clock.System.now().toEpochMilliseconds()
+        // Item 1 is long past the 24h window; item 2 was just trashed.
+        h.repository.markTrashed(listOf("src:1"), now - PhotoActionsController.TRASH_RETENTION_MS - 1_000L)
+        h.repository.markTrashed(listOf("src:2"), now)
+
+        val outcome = h.controller.purgeExpired().getOrThrow()
+
+        assertEquals(1, outcome.succeeded)
+        assertNull(h.repository.itemById("src:1"), "past-window item is gone for good")
+        assertNotNull(h.repository.itemById("src:2"), "still-fresh item stays in Trash")
+        assertEquals(listOf("src-id"), source.deletedIds)
+    }
+
+    @Test
+    fun purgeExpiredIsANoOpWhenNothingHasExpired() = runTest {
+        val source = FakeSource(config("src"))
+        val h = harness(source, FakeSource(config("dst")))
+        h.insertItem()
+        h.controller.delete(listOf(h.item())).getOrThrow()
+
+        val outcome = h.controller.purgeExpired().getOrThrow()
+
+        assertEquals(0, outcome.succeeded)
+        assertEquals(0, outcome.failed)
         assertTrue(source.deletedIds.isEmpty())
         assertNotNull(h.repository.itemById("src:1"))
     }

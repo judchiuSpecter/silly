@@ -11,6 +11,7 @@ import dev.photohub.shared.source.MediaSource
 import dev.photohub.shared.source.SourceRegistry
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -18,6 +19,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.time.Clock
 import okio.Path
 import okio.Path.Companion.toPath
 import java.util.UUID
@@ -26,10 +28,15 @@ import java.util.UUID
  * Explicit, user-triggered Delete/Move actions for timeline items.
  *
  * These are deliberately separate from sync: nothing here runs automatically.
- * Delete removes the item from its owning source only. Move first copies the
- * original to the destination chosen for this operation, verifies the bytes, and
- * only then deletes the source copy and the local index row. Any failed step
- * keeps the original and the index row, so a retry is always safe.
+ * [delete] is a soft-delete — it only sets [MediaItem.trashedAt], so an item
+ * can be undone from Settings > Trash for [TRASH_RETENTION_MS] before it is
+ * gone for good. [deleteForever] is the real, irreversible removal from the
+ * owning source: it is what Trash's "Delete Forever" button calls, and what
+ * [purgeExpired] calls automatically once an item's window has elapsed. Move
+ * first copies the original to the destination chosen for this operation,
+ * verifies the bytes, and only then deletes the source copy and the local
+ * index row. Any failed step keeps the original and the index row, so a retry
+ * is always safe.
  */
 class PhotoActionsController(
     private val repository: MediaRepository,
@@ -64,7 +71,16 @@ class PhotoActionsController(
     // Deletes and moves touch remote originals and can take minutes. They must
     // outlive the composable that started them — a dialog dismiss or rotation
     // used to cancel the job mid-batch and leave the source copy behind.
-    private val actionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    //
+    // The handler is a last resort: every known failure path already reports
+    // through [State.message], but a source implementation that throws
+    // instead of returning Result.failure would otherwise crash the whole
+    // app from a background dispatcher with no UI feedback at all.
+    private val crashGuard = CoroutineExceptionHandler { _, t ->
+        lastMessage = t.message
+        _state.value = State(message = "Action failed: ${t.message ?: t::class.simpleName}")
+    }
+    private val actionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + crashGuard)
     private var actionJob: Job? = null
 
     /** Starts a delete outside Compose's scope; ignored if one is already running. */
@@ -72,6 +88,15 @@ class PhotoActionsController(
         if (actionJob?.isActive == true || _state.value.running) return
         actionJob = actionScope.launch {
             delete(items)
+            withContext(Dispatchers.Main) { onComplete() }
+        }
+    }
+
+    /** Starts a permanent delete (from Trash) outside Compose's scope. */
+    fun requestDeleteForever(items: List<MediaItem>, onComplete: () -> Unit = {}) {
+        if (actionJob?.isActive == true || _state.value.running) return
+        actionJob = actionScope.launch {
+            deleteForever(items)
             withContext(Dispatchers.Main) { onComplete() }
         }
     }
@@ -90,8 +115,36 @@ class PhotoActionsController(
         _state.value = State()
     }
 
-    /** Deletes the source copy and the index row. No confirmation here — the UI owns that. */
+    /**
+     * Soft-deletes: marks each item trashed and hides it from the timeline.
+     * Nothing is sent to the source yet, so this is always instant and
+     * offline-safe, and always "succeeds" for a known item. Undo it from
+     * Settings > Trash, or wait out [TRASH_RETENTION_MS] for [purgeExpired]
+     * to finish the job via [deleteForever].
+     */
     suspend fun delete(items: List<MediaItem>): Result<Outcome> {
+        if (_state.value.running) return alreadyRunning()
+        lastMessage = null
+        _state.value = State(running = true)
+        val distinct = items.distinctBy { it.id }
+        repository.markTrashed(distinct.map { it.id }, Clock.System.now().toEpochMilliseconds())
+        val outcome = Outcome(succeeded = distinct.size)
+        _state.value = finishedState(outcome)
+        return Result.success(outcome)
+    }
+
+    /** Brings a trashed item back into the timeline; a no-op if it was not trashed. */
+    fun restore(item: MediaItem) = repository.restoreFromTrash(item.id)
+
+    /** Everything currently in Trash, most-recently-trashed first. */
+    fun trashedItems(): List<MediaItem> = repository.trashedItems()
+
+    /**
+     * Deletes the source copy and the index row for good. This is the real
+     * delete: it is what [delete] used to do directly, now reached only via
+     * Trash's "Delete Forever" or the daily [purgeExpired] sweep.
+     */
+    suspend fun deleteForever(items: List<MediaItem>): Result<Outcome> {
         if (_state.value.running) return alreadyRunning()
         lastMessage = null
         _state.value = State(running = true)
@@ -129,6 +182,20 @@ class PhotoActionsController(
             _state.value = finishedState(outcome)
         }
         return Result.success(outcome)
+    }
+
+    /**
+     * Daily sweep: finds everything trashed more than [TRASH_RETENTION_MS]
+     * ago and actually removes it via [deleteForever]. A failure (source
+     * offline, revoked token) leaves the row trashed so the next sweep
+     * retries it; it is not resurrected into the timeline.
+     */
+    suspend fun purgeExpired(): Result<Outcome> {
+        if (_state.value.running) return alreadyRunning()
+        val cutoff = Clock.System.now().toEpochMilliseconds() - TRASH_RETENTION_MS
+        val expired = repository.expiredTrash(cutoff)
+        if (expired.isEmpty()) return Result.success(Outcome())
+        return deleteForever(expired)
     }
 
     /**
@@ -298,4 +365,9 @@ class PhotoActionsController(
     private fun finishedState(outcome: Outcome): State = State(
         message = listOfNotNull(outcome.text, lastMessage).joinToString(" "),
     )
+
+    companion object {
+        /** How long a soft-deleted item can be restored from Trash before the sweep purges it. */
+        const val TRASH_RETENTION_MS: Long = 24 * 60 * 60 * 1000L
+    }
 }

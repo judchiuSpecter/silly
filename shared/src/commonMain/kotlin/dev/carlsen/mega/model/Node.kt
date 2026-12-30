@@ -13,6 +13,10 @@ class Node(
     var size: Long = 0,
     var timestamp: kotlin.time.Instant = kotlin.time.Instant.fromEpochMilliseconds(0),
     var meta: NodeMeta = NodeMeta(),
+    // Raw "fa" string from the node listing, e.g. "0*<handle>/1*<handle>"
+    // (thumbnail*/preview*). Null/blank means MEGA has no resident thumbnail
+    // for this file yet.
+    var fileAttrString: String? = null,
 ) {
     fun getChildren(): List<Node> = children
 

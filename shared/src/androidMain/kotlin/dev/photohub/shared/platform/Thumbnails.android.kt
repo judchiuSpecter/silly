@@ -3,14 +3,19 @@ package dev.photohub.shared.platform
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.util.Size
 import androidx.annotation.RequiresApi
+import dev.photohub.shared.model.PhotoEditOptions
+import dev.photohub.shared.model.RenderedImage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okio.Path
 import java.io.File
+import java.io.FileOutputStream
+import kotlin.math.roundToInt
 
 /**
  * Android thumbnail renderer.
@@ -36,7 +41,11 @@ actual suspend fun renderThumbnail(
     sourceRef: String,
     target: Path,
     maxEdge: Int,
+    allowFullHeicFallback: Boolean,
 ): Boolean = withContext(Dispatchers.IO) {
+    // allowFullHeicFallback is desktop-only: Android's no-preview fallback
+    // (ImageDecoder's hardware HEVC path, see decodeHeic below) is already
+    // cheap, so it is always attempted regardless of the caller.
     val bitmap = loadFromMediaStore(sourceRef, maxEdge)
         ?: decodeFallback(sourceRef, maxEdge)
         ?: return@withContext false
@@ -65,12 +74,86 @@ private fun loadFromMediaStore(sourceRef: String, maxEdge: Int): Bitmap? {
     }.getOrNull()
 }
 
+actual suspend fun renderEditedImage(
+    sourceRef: String,
+    target: Path,
+    options: PhotoEditOptions,
+    dateTakenEpochMs: Long,
+): Result<RenderedImage> = withContext(Dispatchers.IO) {
+    runCatching {
+        val staged = materializeLocalFile(sourceRef)
+        try {
+            val bitmap = decodeFullImage(staged.path.toString())
+                ?: error("Could not decode ${File(staged.path.toString()).name}")
+            try {
+                val resized = if (options.reduceSize) bitmap.resized(options.percent) else bitmap
+                val scaled = resized.rotated(options.rotateQuarterTurns)
+                val out = File(target.toString())
+                out.parentFile?.mkdirs()
+                val tmp = File(out.absolutePath + ".tmp")
+                try {
+                    tmp.outputStream().use { scaled.compress(Bitmap.CompressFormat.JPEG, 88, it) }
+                    if (out.exists() && !out.delete()) error("Could not replace ${out.name}")
+                    if (!tmp.renameTo(out)) error("Could not write ${out.name}")
+                } finally {
+                    tmp.delete()
+                    if (resized !== bitmap && resized !== scaled) resized.recycle()
+                    if (scaled !== bitmap) scaled.recycle()
+                }
+                stampJpegDate(target, dateTakenEpochMs)
+                RenderedImage(
+                    width = scaled.width,
+                    height = scaled.height,
+                    sizeBytes = out.length(),
+                    originalWidth = bitmap.width,
+                    originalHeight = bitmap.height,
+                )
+            } finally {
+                bitmap.recycle()
+            }
+        } finally {
+            if (staged.isTemporary) staged.path.toFile().delete()
+        }
+    }
+}
+
+/** Full decode for edits: thumbnails use the preview path, edits need real pixels. */
+private fun decodeFullImage(ref: String): Bitmap? {
+    val file = File(ref)
+    if (HeicDecoder.isHeic(file)) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            decodeWithImageDecoder(file, Int.MAX_VALUE)?.let { return it }
+        }
+        // API 26/27 have no platform HEIF decoder. An explicit edit may pay the
+        // full-grid cost; thumbnails never do.
+        return HeicDecoder.decodeFull(file)?.toBitmap()
+    }
+    if (!ref.startsWith("content://")) {
+        return runCatching { BitmapFactory.decodeFile(ref) }.getOrNull()
+    }
+    return runCatching {
+        val resolver = AndroidPlatform.appContext.contentResolver
+        resolver.openInputStream(Uri.parse(ref))?.use { BitmapFactory.decodeStream(it) }
+    }.getOrNull() ?: runCatching { BitmapFactory.decodeFile(ref) }.getOrNull()
+}
+
+/** [percent] is linear: 100 keeps both edges, 0 makes the longest edge 1px. */
+private fun Bitmap.resized(percent: Int): Bitmap {
+    val scale = percent.coerceIn(0, 100) / 100f
+    val width = (this.width * scale).roundToInt().coerceAtLeast(1)
+    val height = (this.height * scale).roundToInt().coerceAtLeast(1)
+    if (width == this.width && height == this.height) return this
+    val scaled = Bitmap.createScaledBitmap(this, width, height, true)
+    return scaled
+}
+
 private suspend fun decodeFallback(sourceRef: String, maxEdge: Int): Bitmap? {
     if (sourceRef.startsWith("content://")) {
-        val staged = stageContentUri(sourceRef) ?: return decodeSubsampled(sourceRef, maxEdge)
+        val staged = stageContentUri(sourceRef)
+            ?: return decodeSubsampled(sourceRef, maxEdge) ?: decodeVideoFrameBitmap(sourceRef, maxEdge)
         return try {
             if (HeicDecoder.isHeic(staged)) decodeHeic(staged, maxEdge)
-            else decodeSubsampled(sourceRef, maxEdge)
+            else decodeSubsampled(sourceRef, maxEdge) ?: decodeVideoFrameBitmap(sourceRef, maxEdge)
         } finally {
             staged.delete()
         }
@@ -78,7 +161,32 @@ private suspend fun decodeFallback(sourceRef: String, maxEdge: Int): Bitmap? {
 
     val file = File(sourceRef)
     if (file.isFile && HeicDecoder.isHeic(file)) return decodeHeic(file, maxEdge)
-    return decodeSubsampled(sourceRef, maxEdge)
+    return decodeSubsampled(sourceRef, maxEdge) ?: decodeVideoFrameBitmap(sourceRef, maxEdge)
+}
+
+/**
+ * Extracts one video frame via MediaMetadataRetriever. BitmapFactory cannot
+ * decode video containers, so MOV/MP4 thumbnails need the platform retriever.
+ */
+private fun decodeVideoFrameBitmap(sourceRef: String, maxEdge: Int): Bitmap? {
+    val retriever = MediaMetadataRetriever()
+    try {
+        if (sourceRef.startsWith("content://")) {
+            retriever.setDataSource(AndroidPlatform.appContext, Uri.parse(sourceRef))
+        } else {
+            retriever.setDataSource(sourceRef)
+        }
+        // Near the start, but not frame zero: some encoders emit a black or
+        // incomplete first frame. Fall back to the first frame if needed.
+        val frame = retriever.getFrameAtTime(500_000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            ?: retriever.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            ?: return null
+        return frame.fit(maxEdge)
+    } catch (t: Throwable) {
+        return null
+    } finally {
+        runCatching { retriever.release() }
+    }
 }
 
 /**
@@ -116,15 +224,24 @@ private fun decodeWithImageDecoder(file: File, maxEdge: Int): Bitmap? = runCatch
     val source = ImageDecoder.createSource(file)
     ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
         decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE)
-        val width = info.size.width
-        val height = info.size.height
-        val ratio = maxEdge.toFloat() / maxOf(width, height)
-        decoder.setTargetSize(
-            (width * ratio).toInt().coerceAtLeast(1),
-            (height * ratio).toInt().coerceAtLeast(1),
-        )
+        if (maxEdge != Int.MAX_VALUE) {
+            val width = info.size.width
+            val height = info.size.height
+            val ratio = maxEdge.toFloat() / maxOf(width, height)
+            decoder.setTargetSize(
+                (width * ratio).toInt().coerceAtLeast(1),
+                (height * ratio).toInt().coerceAtLeast(1),
+            )
+        }
     }
 }.getOrNull()
+
+/** Rotates clockwise by [quarterTurns] * 90 degrees; 0 returns [this] unchanged. */
+private fun Bitmap.rotated(quarterTurns: Int): Bitmap {
+    if (quarterTurns == 0) return this
+    val matrix = android.graphics.Matrix().apply { postRotate(90f * quarterTurns) }
+    return Bitmap.createBitmap(this, 0, 0, width, height, matrix, true)
+}
 
 private fun HeicDecoder.Rgba.toBitmap(): Bitmap {
     val colors = IntArray(width * height)

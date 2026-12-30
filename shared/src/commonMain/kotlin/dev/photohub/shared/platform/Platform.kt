@@ -1,7 +1,9 @@
 package dev.photohub.shared.platform
 
 import app.cash.sqldelight.db.SqlDriver
+import dev.photohub.shared.model.PhotoEditOptions
 import dev.photohub.shared.model.PhotoMetadata
+import dev.photohub.shared.model.RenderedImage
 import dev.photohub.shared.model.SourceConfig
 import dev.photohub.shared.source.MediaSource
 import okio.FileSystem
@@ -49,6 +51,9 @@ fun migrateSchema(driver: SqlDriver) {
     runCatching {
         driver.execute(null, "ALTER TABLE MediaItem ADD COLUMN thumbCacheKey TEXT", 0)
     }
+    runCatching {
+        driver.execute(null, "ALTER TABLE MediaItem ADD COLUMN trashedAt INTEGER", 0)
+    }
 }
 
 /**
@@ -77,8 +82,37 @@ expect fun createLocalSource(config: SourceConfig): MediaSource?
  * on Android, an absolute file path on desktop. Returns false when the image
  * could not be decoded (corrupt file, unsupported codec) so the caller can skip
  * it rather than failing the whole batch.
+ *
+ * [allowFullHeicFallback] controls what happens when a HEIC file has no small
+ * embedded preview frame (some iPhone photos only carry the full-resolution
+ * grid). Expanding that grid costs ~4s and several hundred MB, so it is off by
+ * default: a local-library scan would pay that cost for nothing extra, since
+ * the original is already sitting on disk either way. MEGA and NAS callers set
+ * this true because they already download the whole original to build a
+ * thumbnail at all, so the extra decode is the only remaining cost, not an
+ * additional one. Desktop's actual honors the flag directly; Android's does
+ * not need to, because its platform fallback (hardware HEVC decode) is cheap
+ * enough to always attempt regardless.
  */
-expect suspend fun renderThumbnail(sourceRef: String, target: Path, maxEdge: Int): Boolean
+expect suspend fun renderThumbnail(
+    sourceRef: String,
+    target: Path,
+    maxEdge: Int,
+    allowFullHeicFallback: Boolean = false,
+): Boolean
+
+/**
+ * Decodes the full image at [sourceRef], applies [options], and writes a JPEG to
+ * [target]. Unlike [renderThumbnail] this is only called for an explicit edit, so
+ * a full HEIC decode is acceptable here. The original capture time is stamped
+ * into EXIF on the output file. Returns null in [Result] when decoding fails.
+ */
+expect suspend fun renderEditedImage(
+    sourceRef: String,
+    target: Path,
+    options: PhotoEditOptions,
+    dateTakenEpochMs: Long,
+): Result<RenderedImage>
 
 /**
  * How many thumbnails to render at once. Tracks available CPU cores, capped on

@@ -47,6 +47,7 @@ import dev.photohub.shared.data.AccountsController.SourceAccount
 import dev.photohub.shared.data.ArchiveController
 import dev.photohub.shared.data.ThemeMode
 import dev.photohub.shared.model.SourceType
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.time.Clock
 
@@ -69,6 +70,7 @@ fun AccountsScreen(
     maxUploadsPerHour: Int = 300,
     onMaxUploadsPerHourChange: (Int) -> Unit = {},
     onRetrySource: (String) -> Unit,
+    onOpenTrash: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val state by controller.state.collectAsState()
@@ -87,6 +89,17 @@ fun AccountsScreen(
         // Quota is a live, account-wide number: fetch only while this screen is
         // open, not as part of the timeline sync.
         controller.refreshQuotas()
+    }
+
+    // The upload queue drains on a background worker this screen does not
+    // own, so its counts need their own poll to move while "Sync now" (or the
+    // periodic worker) is running — refresh() alone only reacts to actions
+    // taken from this screen.
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(2_000)
+            controller.refresh()
+        }
     }
 
     Column(
@@ -178,6 +191,7 @@ fun AccountsScreen(
             maxUploadsPerHour = maxUploadsPerHour,
             onChange = onMaxUploadsPerHourChange,
         )
+        TrashEntryCard(onOpenTrash = onOpenTrash)
     }
 
     if (showAddSource) {
@@ -1133,6 +1147,28 @@ private fun UploadRateCard(
                     }
                 }
             }
+        }
+    }
+}
+
+/** Opens the Trash screen; deliberately no badge/count here, by design. */
+@Composable
+private fun TrashEntryCard(onOpenTrash: () -> Unit) {
+    Card(Modifier.fillMaxWidth().clickable(onClick = onOpenTrash)) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column {
+                Text("Trash", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "Deleted items, undoable for 24 hours.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Text("\u2192", style = MaterialTheme.typography.titleMedium)
         }
     }
 }

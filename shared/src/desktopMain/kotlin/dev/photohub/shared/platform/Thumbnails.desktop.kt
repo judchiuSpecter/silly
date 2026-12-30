@@ -1,12 +1,16 @@
 package dev.photohub.shared.platform
 
+import dev.photohub.shared.model.PhotoEditOptions
+import dev.photohub.shared.model.RenderedImage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okio.Path
 import java.awt.RenderingHints
 import java.awt.image.BufferedImage
 import java.io.File
+import java.util.concurrent.TimeUnit
 import javax.imageio.ImageIO
+import kotlin.math.roundToInt
 
 /**
  * Desktop thumbnail renderer built on ImageIO.
@@ -26,17 +30,27 @@ actual suspend fun renderThumbnail(
     sourceRef: String,
     target: Path,
     maxEdge: Int,
+    allowFullHeicFallback: Boolean,
 ): Boolean = withContext(Dispatchers.IO) {
     val file = File(sourceRef)
     if (!file.isFile) return@withContext false
 
     val scaled = if (HeicDecoder.isHeic(file)) {
-        // Only the embedded preview is decoded. Expanding the full HEIF grid
-        // costs ~10s and ~800MB per file and made the timeline spin.
-        val heic = HeicDecoder.decodePreview(file) ?: return@withContext false
+        // Only the embedded preview is decoded by default. Expanding the full
+        // HEIF grid costs ~4s and ~600MB per file. A local-library scan has
+        // nothing to show for that cost (the original is already on disk
+        // either way), so it skips files without a preview. Callers that
+        // already downloaded the whole original just to get here (MEGA, NAS)
+        // opt into the fallback instead, since the expensive part already
+        // happened.
+        val heic = HeicDecoder.decodePreview(file)
+            ?: (if (allowFullHeicFallback) HeicDecoder.decodeFull(file) else null)
+            ?: return@withContext false
         scaleToFit(heic.toBufferedImage(), maxEdge)
     } else {
-        val decoded = decodeSubsampled(file, maxEdge) ?: return@withContext false
+        val decoded = decodeSubsampled(file, maxEdge)
+            ?: decodeVideoFrame(file, maxEdge)
+            ?: return@withContext false
         scaleToFit(decoded, maxEdge)
     }
 
@@ -50,6 +64,81 @@ actual suspend fun renderThumbnail(
     }.getOrDefault(false)
     if (!ok) tmp.delete()
     ok
+}
+
+actual suspend fun renderEditedImage(
+    sourceRef: String,
+    target: Path,
+    options: PhotoEditOptions,
+    dateTakenEpochMs: Long,
+): Result<RenderedImage> = withContext(Dispatchers.IO) {
+    runCatching {
+        val file = File(sourceRef)
+        if (!file.isFile) error("Edited source is not a file: $sourceRef")
+        val decoded = if (HeicDecoder.isHeic(file)) {
+            HeicDecoder.decodeFull(file)?.toBufferedImage()
+        } else {
+            runCatching { ImageIO.read(file) }.getOrNull()
+        } ?: error("Could not decode ${file.name}")
+
+        val resized = if (options.reduceSize) decoded.resized(options.percent) else decoded.toRgb()
+        val scaled = resized.rotated(options.rotateQuarterTurns)
+        val out = File(target.toString())
+        out.parentFile?.mkdirs()
+        val tmp = File(out.absolutePath + ".tmp")
+        try {
+            val writer = ImageIO.getImageWritersByFormatName("jpg").next()
+                ?: error("No JPEG writer available")
+            val params = writer.defaultWriteParam.apply {
+                if (canWriteCompressed()) {
+                    compressionMode = javax.imageio.ImageWriteParam.MODE_EXPLICIT
+                    compressionQuality = 0.88f
+                }
+            }
+            tmp.outputStream().use { output ->
+                ImageIO.createImageOutputStream(output).use { imageOutput ->
+                    writer.output = imageOutput
+                    try {
+                        writer.write(null, javax.imageio.IIOImage(scaled, null, null), params)
+                        imageOutput.flush()
+                    } finally {
+                        writer.dispose()
+                    }
+                }
+            }
+            if (out.exists() && !out.delete()) error("Could not replace ${out.name}")
+            if (!tmp.renameTo(out)) error("Could not write ${out.name}")
+        } finally {
+            tmp.delete()
+        }
+        stampJpegDate(target, dateTakenEpochMs)
+        RenderedImage(
+            width = scaled.width,
+            height = scaled.height,
+            sizeBytes = out.length(),
+            originalWidth = decoded.width,
+            originalHeight = decoded.height,
+        )
+    }
+}
+
+/** [percent] is linear: 100 keeps both edges, 0 makes the longest edge 1px. */
+private fun BufferedImage.resized(percent: Int): BufferedImage {
+    val scale = percent.coerceIn(0, 100) / 100f
+    val width = (this.width * scale).roundToInt().coerceAtLeast(1)
+    val height = (this.height * scale).roundToInt().coerceAtLeast(1)
+    if (width == this.width && height == this.height) return toRgb()
+    return BufferedImage(width, height, BufferedImage.TYPE_INT_RGB).apply {
+        createGraphics().run {
+            setRenderingHint(
+                RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_BICUBIC,
+            )
+            setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY)
+            drawImage(this@resized, 0, 0, width, height, null)
+            dispose()
+        }
+    }
 }
 
 /** Decodes [file] at the smallest power-of-two subsampling that still covers [maxEdge]. */
@@ -74,6 +163,68 @@ private fun decodeSubsampled(file: File, maxEdge: Int): BufferedImage? = runCatc
         }
     }
 }.getOrNull()
+
+/**
+ * Extracts one video frame with ffmpeg. Desktop has no platform video decoder
+ * (ImageIO reads stills only), so MOV/MP4 thumbnails need an external tool.
+ * Returns null when ffmpeg is unavailable or the file yields no frame.
+ */
+private fun decodeVideoFrame(file: File, maxEdge: Int): BufferedImage? {
+    if (!ffmpegAvailable()) return null
+    val out = runCatching { File.createTempFile("photohub-vthumb-", ".jpg") }.getOrNull() ?: return null
+    try {
+        for (timestamp in VIDEO_SEEK_TIMES_SECONDS) {
+            val ok = runCatching {
+                val process = ProcessBuilder(
+                    "ffmpeg", "-v", "error",
+                    "-ss", timestamp.toString(),
+                    "-i", file.absolutePath,
+                    "-frames:v", "1",
+                    "-vf", "scale=$maxEdge:$maxEdge:force_original_aspect_ratio=decrease",
+                    "-q:v", "3", "-y", out.absolutePath,
+                ).redirectErrorStream(true).start()
+                val finished = process.waitFor(VIDEO_FRAME_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                if (!finished) {
+                    process.destroyForcibly()
+                    false
+                } else {
+                    // Drain remaining output so the child cannot block on a full pipe.
+                    runCatching { process.inputStream.readBytes() }
+                    process.exitValue() == 0 && out.length() > 0
+                }
+            }.getOrDefault(false)
+            if (ok) {
+                val image = runCatching { ImageIO.read(out) }.getOrNull()
+                if (image != null) return image
+            }
+        }
+        return null
+    } finally {
+        out.delete()
+    }
+}
+
+@Volatile
+private var ffmpegAvailableCached: Boolean? = null
+
+private fun ffmpegAvailable(): Boolean {
+    ffmpegAvailableCached?.let { return it }
+    val available = runCatching {
+        val process = ProcessBuilder("ffmpeg", "-version").redirectErrorStream(true).start()
+        val finished = process.waitFor(5, TimeUnit.SECONDS)
+        if (!finished) {
+            process.destroyForcibly()
+            false
+        } else {
+            process.exitValue() == 0
+        }
+    }.getOrDefault(false)
+    ffmpegAvailableCached = available
+    return available
+}
+
+private val VIDEO_SEEK_TIMES_SECONDS = listOf(0.0, 1.0)
+private const val VIDEO_FRAME_TIMEOUT_SECONDS = 30L
 
 /** Scales [src] so its longest edge is [maxEdge], preserving aspect ratio. */
 private fun scaleToFit(src: BufferedImage, maxEdge: Int): BufferedImage {
@@ -116,6 +267,26 @@ private fun HeicDecoder.Rgba.toBufferedImage(): BufferedImage =
             }
         }
     }
+
+/** Rotates clockwise by [quarterTurns] * 90 degrees; 0 returns [this] unchanged. */
+private fun BufferedImage.rotated(quarterTurns: Int): BufferedImage {
+    if (quarterTurns == 0) return this
+    val srcWidth = width
+    val srcHeight = height
+    val swapDimensions = quarterTurns % 2 != 0
+    val outWidth = if (swapDimensions) srcHeight else srcWidth
+    val outHeight = if (swapDimensions) srcWidth else srcHeight
+    val src = this
+    return BufferedImage(outWidth, outHeight, BufferedImage.TYPE_INT_RGB).apply {
+        createGraphics().run {
+            translate(outWidth / 2.0, outHeight / 2.0)
+            rotate(Math.PI / 2 * quarterTurns)
+            translate(-srcWidth / 2.0, -srcHeight / 2.0)
+            drawImage(src, 0, 0, null)
+            dispose()
+        }
+    }
+}
 
 private fun BufferedImage.toRgb(): BufferedImage {
     if (type == BufferedImage.TYPE_INT_RGB) return this

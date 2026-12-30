@@ -1,8 +1,10 @@
 package dev.photohub.shared.source
 
+import dev.photohub.shared.model.EditedMedia
 import dev.photohub.shared.model.LocalSourceConfig
 import dev.photohub.shared.model.RemoteMedia
 import dev.photohub.shared.model.SourceConfig
+import dev.photohub.shared.platform.sha256OfFile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -10,6 +12,7 @@ import okio.FileSystem
 import okio.Path
 import okio.Path.Companion.toPath
 import java.io.File
+import java.util.UUID
 
 /**
  * Desktop local source: walks the configured root directories and reports every
@@ -37,6 +40,7 @@ class LocalDirectorySource(
     /** Local files can be written when this source is the designated archive target. */
     override val canUpload: Boolean get() = true
     override val canDelete: Boolean get() = true
+    override val canEdit: Boolean get() = true
 
     override suspend fun list(cursor: String?): Result<MediaPage> =
         withContext(Dispatchers.IO) {
@@ -147,6 +151,81 @@ class LocalDirectorySource(
             require(fs.metadata(target).isRegularFile) { "Not a file: ${item.displayName}" }
             fs.delete(target)
         }
+    }
+
+    /**
+     * Replaces a photo with the rendered JPEG beside the original. The copy is
+     * hashed before anything is removed, so a bad render leaves the original in
+     * place. A changed extension changes the path (and therefore the remote id).
+     */
+    override suspend fun replaceEdited(
+        item: RemoteMedia,
+        edited: EditedMedia,
+        onProgress: (Float) -> Unit,
+    ): Result<RemoteMedia> = withContext(Dispatchers.IO) {
+        runCatching {
+            val original = item.remoteId.toPath()
+            val parent = original.parent ?: error("Original has no parent directory")
+            require(
+                edited.displayName.isNotBlank() &&
+                    edited.displayName !in setOf(".", "..") &&
+                    edited.displayName.none { it == '/' || it == '\\' },
+            ) { "Invalid edited file name: ${edited.displayName}" }
+            val target = parent / edited.displayName
+            val temp = parent / ".${target.name}.photohub-edit-${UUID.randomUUID()}.tmp"
+            ensureInsideConfiguredRoot(original, target, temp)
+
+            require(fs.metadata(original).isRegularFile) { "Not a file: ${item.displayName}" }
+            val expectedHash = edited.contentHash
+                ?: error("Edited file has no content hash")
+            if (fs.exists(target)) {
+                require(fs.metadata(target).isRegularFile) { "Target is not a file: $target" }
+                require(fs.canonicalize(target) == fs.canonicalize(original)) {
+                    "Refusing to overwrite a different file at $target"
+                }
+            }
+
+            try {
+                File(edited.localPath).copyTo(File(temp.toString()), overwrite = false)
+                val actualHash = sha256OfFile(temp.toString())
+                require(actualHash == expectedHash) { "Edited file failed verification" }
+                // Set the mtime on the verified copy so a failed rename cannot
+                // leave the original with a stale capture date.
+                File(temp.toString()).setLastModified(edited.dateTakenEpochMs)
+                onProgress(0.75f)
+
+                if (original != target) fs.delete(original)
+                if (fs.exists(target)) fs.delete(target)
+                val moved = File(temp.toString()).renameTo(File(target.toString()))
+                if (!moved) {
+                    if (!fs.exists(original)) {
+                        File(temp.toString()).copyTo(File(original.toString()), overwrite = true)
+                    }
+                    error("Could not replace ${item.displayName}")
+                }
+                onProgress(1f)
+
+                RemoteMedia(
+                    remoteId = target.toString(),
+                    displayName = edited.displayName,
+                    mimeType = edited.mimeType,
+                    isVideo = false,
+                    sizeBytes = edited.sizeBytes,
+                    dateTakenEpochMs = edited.dateTakenEpochMs,
+                    width = edited.width,
+                    height = edited.height,
+                    contentHash = edited.contentHash,
+                )
+            } finally {
+                runCatching { fs.delete(temp) }
+            }
+        }
+    }
+
+    private fun ensureInsideConfiguredRoot(vararg paths: Path) {
+        require(roots.any { root ->
+            runCatching { paths.forEach { ensureInside(root, it) } }.isSuccess
+        }) { "Refusing to touch a file outside the indexed folder" }
     }
 
     private fun ensureInside(root: Path, target: Path) {

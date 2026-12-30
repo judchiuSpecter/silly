@@ -16,7 +16,7 @@ import okio.Path
 /**
  * Generates and tracks downscaled thumbnails for indexed media.
  *
- * The timeline grid draws ~108dp cells, so pointing the image loader at a 4K
+ * The timeline grid draws ~160dp cells, so pointing the image loader at a 4K
  * original means decoding tens of megapixels per cell. Thumbnails are rendered
  * once into the app cache and recorded in `thumbCachePath`, after which the grid
  * only ever decodes small files.
@@ -34,8 +34,9 @@ class ThumbnailStore(private val db: PhotoHubDatabase) {
         const val LOCAL_THUMB_LIMIT = 300
     }
 
-    /** Longest edge of a generated thumbnail, in pixels. */
-    private val maxEdge = 384
+    /** Longest edge of a generated thumbnail, in pixels. Matches the 160dp grid
+     * tile at up to 3x pixel density, so it stays sharp on phones/tablets. */
+    private val maxEdge = 480
 
     private val thumbDir: Path by lazy {
         (cacheDir / "thumbs").also { fileSystem.createDirectories(it) }

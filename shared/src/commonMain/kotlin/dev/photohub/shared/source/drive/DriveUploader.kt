@@ -72,6 +72,51 @@ class DriveUploader(
     }
 
     /**
+     * Creates a new file in [parentFolderId] as a replacement for an edit.
+     *
+     * Unlike [upload] this skips name+size deduplication: an edited copy may
+     * share a name with the original while having different bytes, and that
+     * dedupe would silently return the stale file instead of uploading.
+     */
+    suspend fun uploadReplacement(
+        local: String,
+        parentFolderId: String,
+        name: String,
+        mimeType: String,
+        dateTakenEpochMs: Long,
+        onProgress: (Float) -> Unit = {},
+    ): DriveFile {
+        val total = fileSize(local) ?: error("Cannot determine size of $local")
+        val sessionUrl = api.startResumableUpload(
+            name = name,
+            parentFolderId = parentFolderId,
+            mimeType = mimeType,
+            dateTakenEpochMs = dateTakenEpochMs,
+        )
+        return uploadChunks(sessionUrl, local, total, onProgress)
+    }
+
+    /**
+     * Replaces the bytes of an existing file in place with [local].
+     *
+     * The name and MIME type may change (edited output is always JPEG), while
+     * [dateTakenEpochMs] is written into Drive metadata so a later listing
+     * keeps the original capture date instead of the edit's upload time.
+     */
+    suspend fun update(
+        local: String,
+        fileId: String,
+        name: String,
+        mimeType: String,
+        dateTakenEpochMs: Long,
+        onProgress: (Float) -> Unit = {},
+    ): DriveFile {
+        val total = fileSize(local) ?: error("Cannot determine size of $local")
+        val sessionUrl = api.startResumableUpdate(fileId, name, mimeType, dateTakenEpochMs)
+        return uploadChunks(sessionUrl, local, total, onProgress)
+    }
+
+    /**
      * Sends the file in chunks, honouring Drive's resume protocol.
      *
      * Drive replies 308 while it wants more data, and its `Range` header is
@@ -79,7 +124,7 @@ class DriveUploader(
      * what was sent. Trusting the local counter instead would corrupt the file
      * by continuing from the wrong offset.
      */
-    private suspend fun uploadChunks(
+    internal suspend fun uploadChunks(
         sessionUrl: String,
         local: String,
         total: Long,

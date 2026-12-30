@@ -3,6 +3,7 @@ package dev.photohub.shared.platform
 import app.cash.sqldelight.db.SqlDriver
 import app.cash.sqldelight.driver.jdbc.sqlite.JdbcSqliteDriver
 import dev.photohub.shared.data.CameraUploadScanner
+import dev.photohub.shared.data.PhotoActionsController
 import dev.photohub.shared.data.UploadManager
 import dev.photohub.shared.data.UploadTarget
 import dev.photohub.shared.db.PhotoHubDatabase
@@ -87,7 +88,10 @@ actual class BackgroundScheduler : KoinComponent {
             Thread(r, "photohub-sync").apply { isDaemon = true }
         }.also {
             it.scheduleAtFixedRate(
-                { /* TODO(M3): refresh enabled sources */ },
+                {
+                    // TODO(M3): also refresh enabled sources here.
+                    runCatching { runBlocking { get<PhotoActionsController>().purgeExpired() } }
+                },
                 1,
                 24 * 60,
                 TimeUnit.MINUTES,

@@ -1,5 +1,6 @@
 package dev.photohub.shared.source.nas
 
+import dev.photohub.shared.model.EditedMedia
 import dev.photohub.shared.model.RemoteMedia
 import dev.photohub.shared.model.SourceConfig
 import dev.photohub.shared.platform.fileSystem
@@ -22,6 +23,7 @@ import net.schmizz.sshj.SSHClient
 import net.schmizz.sshj.transport.verification.PromiscuousVerifier
 import net.schmizz.sshj.xfer.FileSystemFile
 import okio.Path
+import okio.Path.Companion.toPath
 import java.io.File
 import java.util.UUID
 
@@ -58,6 +60,7 @@ class NasMediaSource(
     /** Writable only for explicit Archive actions, never for camera uploads. */
     override val canUpload: Boolean get() = true
     override val canDelete: Boolean get() = true
+    override val canEdit: Boolean get() = true
 
     override suspend fun list(cursor: String?): Result<MediaPage> = withContext(Dispatchers.IO) {
         runCatching {
@@ -145,7 +148,11 @@ class NasMediaSource(
                         // fall through to the local ffmpeg renderer.
                         if (!fetchViaFileStation(item, target)) {
                             downloadThumbnail(item, raw)
-                            if (!renderThumbnail(raw.toString(), target, THUMB_EDGE)) {
+                            // The whole original was just downloaded, so a HEIC
+                            // file with no small embedded preview is worth fully
+                            // decoding here: the expensive part (the download)
+                            // already happened.
+                            if (!renderThumbnail(raw.toString(), target, THUMB_EDGE, allowFullHeicFallback = true)) {
                                 error("Could not render a NAS thumbnail for ${item.displayName}")
                             }
                         }
@@ -207,6 +214,15 @@ class NasMediaSource(
      * recoverable: empty `.silly-trash` manually in QTS/File Station when
      * its contents are no longer wanted. Trashed files are dot-folders, so
      * the File Station listing already skips them.
+     *
+     * This is only ever reached through [dev.photohub.shared.data.PhotoActionsController.deleteForever],
+     * i.e. after Silly's own 24h Trash window has already elapsed (or the
+     * user chose "Delete forever" directly). The two layers are deliberately
+     * redundant rather than merged: Silly's Trash is the uniform, time-boxed
+     * undo surfaced in Settings -> Trash across every source, while
+     * `.silly-trash` is NAS-specific belt-and-braces that survives even a bug
+     * in the app's own bookkeeping, at the cost of needing a manual empty in
+     * File Station.
      */
     override suspend fun delete(item: RemoteMedia): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
@@ -232,6 +248,64 @@ class NasMediaSource(
             }
         }
     }
+
+    /**
+     * Replaces a listed NAS photo with its edited JPEG. The filename may change
+     * (HEIC -> JPEG), so only the last path segment is swapped; the verified
+     * upload and mtime preservation happen in [NasArchiveWriter].
+     */
+    override suspend fun replaceEdited(
+        item: RemoteMedia,
+        edited: EditedMedia,
+        onProgress: (Float) -> Unit,
+    ): Result<RemoteMedia> = withContext(Dispatchers.IO) {
+        runCatching {
+            val oldRemotePath = item.remoteId
+            val slash = oldRemotePath.lastIndexOf('/')
+            require(slash >= 0) { "NAS remote path has no folder: $oldRemotePath" }
+            val newRemotePath = oldRemotePath.substring(0, slash + 1) + safeEditName(edited.displayName)
+            requireInShare(oldRemotePath, "edit")
+            requireInShare(newRemotePath, "edit")
+
+            writer.replaceVerified(
+                edited.localPath.toPath(),
+                oldRemotePath,
+                newRemotePath,
+                edited.dateTakenEpochMs,
+            ).getOrThrow()
+            onProgress(1f)
+
+            RemoteMedia(
+                remoteId = newRemotePath,
+                displayName = edited.displayName,
+                mimeType = edited.mimeType,
+                isVideo = false,
+                sizeBytes = edited.sizeBytes,
+                dateTakenEpochMs = edited.dateTakenEpochMs,
+                width = edited.width,
+                height = edited.height,
+                thumbnailUrl = null,
+                contentHash = edited.contentHash,
+            )
+        }
+    }
+
+    private fun requireInShare(remotePath: String, action: String) {
+        val root = settings.remotePath.ifBlank { "/" }.trimEnd('/')
+        val prefix = if (root.isEmpty() || root == "/") "/" else "$root/"
+        require(remotePath.startsWith(prefix)) {
+            "Refusing to $action a NAS file outside the configured folder"
+        }
+        require(remotePath.split('/').none { it == "." || it == ".." }) {
+            "Refusing to $action a NAS file with a traversal path"
+        }
+    }
+
+    /** Keeps remote filenames on the share, never in a parent or system folder. */
+    private fun safeEditName(name: String): String =
+        name.map { c ->
+            if (c.isLetterOrDigit() || c in ".-_ ") c else '_'
+        }.joinToString("").ifBlank { "photo" }
 
     private fun remotePathInShare(folder: String, name: String): String {
         val root = settings.remotePath.ifBlank { "/" }.trimEnd('/')
@@ -342,7 +416,7 @@ class NasMediaSource(
         }
 
     private companion object {
-        const val THUMB_EDGE = 384
+        const val THUMB_EDGE = 480
         const val NAS_CONNECT_TIMEOUT_MS = 5_000L
         const val NAS_HANDSHAKE_TIMEOUT_MS = 15_000L
         const val NAS_THUMB_TIMEOUT_MS = 30_000L

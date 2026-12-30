@@ -3,6 +3,7 @@ package dev.photohub.shared.data
 import dev.photohub.shared.db.PhotoHubDatabase
 import dev.photohub.shared.db.upsert
 import dev.photohub.shared.model.LocalSourceConfig
+import dev.photohub.shared.model.RemoteMedia
 import dev.photohub.shared.model.SourceConfig
 import dev.photohub.shared.model.SourceType
 import dev.photohub.shared.db.MediaItem as DbMediaItem
@@ -54,8 +55,23 @@ class MediaRepository(private val db: PhotoHubDatabase) {
                 .thenBy { it.id },
         )
 
+    /**
+     * Content hashes with a copy on at least one cloud source. The timeline's
+     * own rows have already been deduped down to one per hash
+     * ([timelinePage]), so this is how the UI still knows a given photo is
+     * backed up somewhere besides its local copy.
+     */
+    fun cloudBackedHashes(): Set<String> =
+        db.mediaItemQueries.selectCloudBackedHashes().executeAsList().filterNotNull().toSet()
+
     fun itemById(id: String): DbMediaItem? =
         db.mediaItemQueries.selectById(id).executeAsOneOrNull()
+
+    fun itemsBySource(sourceId: String): List<DbMediaItem> =
+        db.mediaItemQueries.selectBySource(sourceId).executeAsList()
+
+    fun itemsByIds(ids: Collection<String>): List<DbMediaItem> =
+        ids.mapNotNull { itemById(it) }
 
     /** Total indexed items across enabled sources (for empty-state detection). */
     fun totalCount(): Long =
@@ -63,6 +79,72 @@ class MediaRepository(private val db: PhotoHubDatabase) {
 
     /** Removes one indexed row after its source copy has actually been deleted. */
     fun deleteMedia(id: String) = db.mediaItemQueries.delete(id)
+
+    /** Soft-deletes: hides the row from the timeline, source copy untouched. */
+    fun markTrashed(ids: Collection<String>, nowEpochMs: Long) {
+        db.transaction {
+            for (id in ids) db.mediaItemQueries.markTrashed(nowEpochMs, id)
+        }
+    }
+
+    /** Undoes a soft-delete, bringing the item back into the timeline. */
+    fun restoreFromTrash(id: String) = db.mediaItemQueries.restoreFromTrash(id)
+
+    /**
+     * Everything in Trash, most-recently-trashed first, for the Trash screen.
+     *
+     * The generated query type narrows `trashedAt` to non-null (it is
+     * constrained by `IS NOT NULL`), so [DbMediaItem]'s own constructor is
+     * passed as the mapper rather than using the default `SelectTrashed` row
+     * type: callers everywhere else deal in [DbMediaItem], and a non-null
+     * `Long` is always a valid [DbMediaItem.trashedAt] (which is `Long?`).
+     */
+    fun trashedItems(): List<DbMediaItem> =
+        db.mediaItemQueries.selectTrashed(::DbMediaItem).executeAsList()
+
+    /** Rows whose retention window has elapsed, for the daily purge sweep. */
+    fun expiredTrash(cutoffEpochMs: Long): List<DbMediaItem> =
+        db.mediaItemQueries.selectExpiredTrash(cutoffEpochMs, ::DbMediaItem).executeAsList()
+
+    /**
+     * Replaces one index row after an Edit changed the source object.
+     *
+     * A source may return a new id and filename (MEGA/NAS upload a new node,
+     * Android/desktop keep the same path but may rename it), so the old row is
+     * deleted and a fresh one inserted rather than updated in place. Cache paths
+     * and EXIF metadata are deliberately dropped: both describe the old bytes.
+     */
+    fun replaceEditedMedia(
+        oldId: String,
+        replacement: RemoteMedia,
+        source: SourceConfig,
+        nowEpochMs: Long,
+    ): DbMediaItem {
+        val newId = "${source.id}:${replacement.remoteId}"
+        db.transaction {
+            db.mediaItemQueries.delete(oldId)
+            db.mediaItemQueries.upsert(
+                id = newId,
+                sourceId = source.id,
+                remoteId = replacement.remoteId,
+                displayName = replacement.displayName,
+                mimeType = replacement.mimeType,
+                isVideo = if (replacement.isVideo) 1L else 0L,
+                sizeBytes = replacement.sizeBytes,
+                width = replacement.width?.toLong(),
+                height = replacement.height?.toLong(),
+                dateTaken = replacement.dateTakenEpochMs,
+                contentHash = replacement.contentHash,
+                thumbCachePath = null,
+                originalCachePath = null,
+                syncState = "INDEXED",
+                remoteThumbUrl = replacement.thumbnailUrl,
+                indexedAt = nowEpochMs,
+                thumbCacheKey = ThumbnailKeys.forItem(source, replacement),
+            )
+        }
+        return itemById(newId) ?: error("Edited row $newId was not indexed")
+    }
 
     /**
      * Ensures the device-local source row exists and returns it. Called on

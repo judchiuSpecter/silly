@@ -4,6 +4,7 @@ import dev.photohub.shared.db.MediaItem
 import dev.photohub.shared.model.SourceConfig
 import dev.photohub.shared.model.SourceType
 import dev.photohub.shared.source.SourceRegistry
+import dev.photohub.shared.source.mega.MegaSource
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -43,6 +44,8 @@ class TimelineController(
         val items: List<MediaItem> = emptyList(),
         val isRefreshing: Boolean = false,
         val error: String? = null,
+        /** Content hashes with a copy on at least one cloud source — drives the sync badge. */
+        val cloudBackedHashes: Set<String> = emptySet(),
     )
 
     private val _state = MutableStateFlow(State())
@@ -77,7 +80,7 @@ class TimelineController(
 
     /** Publishes whatever is already cached, without touching any source. */
     suspend fun loadCached() = withContext(Dispatchers.IO) {
-        _state.value = _state.value.copy(items = page(), error = null)
+        _state.value = _state.value.copy(items = page(), cloudBackedHashes = repository.cloudBackedHashes(), error = null)
     }
 
     /**
@@ -160,6 +163,7 @@ class TimelineController(
 
             _state.value = _state.value.copy(
                 items = page(),
+                cloudBackedHashes = repository.cloudBackedHashes(),
                 // Keep a local failure if there was one; otherwise report the clouds.
                 error = localError ?: cloudErrors.takeIf { it.isNotEmpty() }?.joinToString("; "),
             )
@@ -175,6 +179,58 @@ class TimelineController(
     }
 
     /**
+     * Finishes thumbnailing one remote source in a single pass, ignoring the
+     * per-refresh cap ([ThumbnailStore.REMOTE_THUMB_LIMIT] / [NAS_THUMB_BATCH]).
+     *
+     * Those caps exist so a periodic background refresh cannot turn into a
+     * multi-gigabyte download out of nowhere; this is the deliberate opposite —
+     * a one-off, explicitly requested catch-up (e.g. after connecting a large
+     * MEGA/NAS account, or after a thumbnailing bug fix) that is expected to
+     * take a while and download a lot. Local and Drive sources have nothing to
+     * backfill this way: [ThumbnailStore.generateMissing] already has no cap.
+     */
+    suspend fun backfillThumbnails(sourceId: String): ThumbnailStore.Stats = withContext(Dispatchers.IO) {
+        val config = repository.sourceById(sourceId) ?: error("Unknown source: $sourceId")
+        require(config.type in REMOTE_THUMB_TYPES) { "${config.type} has no remote thumbnail backlog" }
+        val source = sources.create(config) ?: error("Could not connect to ${config.displayName}")
+        val stats = thumbnails.fetchRemote(
+            source,
+            limit = Int.MAX_VALUE,
+            onProgress = { completed ->
+                if (completed % THUMB_REFRESH_INTERVAL == 0) {
+                    _state.value = _state.value.copy(items = page())
+                }
+            },
+        )
+        _state.value = _state.value.copy(items = page(), cloudBackedHashes = repository.cloudBackedHashes())
+        stats
+    }
+
+    /**
+     * One-off prototype, not part of the normal sync path: attaches a
+     * resident MEGA thumbnail attribute (`fa`) to a single node, to verify
+     * the write path end-to-end before trusting it in a bulk backfill.
+     */
+    suspend fun testAttachMegaThumbnail(sourceId: String, remoteId: String): String = withContext(Dispatchers.IO) {
+        val config = repository.sourceById(sourceId) ?: error("Unknown source: $sourceId")
+        require(config.type == SourceType.MEGA) { "${config.type} is not MEGA" }
+        val source = sources.create(config) as? MegaSource ?: error("Could not connect to ${config.displayName}")
+        source.attachThumbnailForTest(remoteId).getOrThrow()
+    }
+
+    /**
+     * One-off prototype, not part of the normal sync path: fetches back a
+     * resident MEGA thumbnail attribute (`fa`) for a single node, to verify
+     * the read path end-to-end before trusting it in [MegaSource.fetchThumbnail].
+     */
+    suspend fun testFetchMegaThumbnail(sourceId: String, remoteId: String): String = withContext(Dispatchers.IO) {
+        val config = repository.sourceById(sourceId) ?: error("Unknown source: $sourceId")
+        require(config.type == SourceType.MEGA) { "${config.type} is not MEGA" }
+        val source = sources.create(config) as? MegaSource ?: error("Could not connect to ${config.displayName}")
+        source.fetchThumbnailForTest(remoteId).getOrThrow()
+    }
+
+    /**
      * Re-attempts exactly one source, bypassing the "already failed" skip in
      * [refresh]. This is what the Sources screen's retry action calls: it
      * clears the alert on success, or replaces it with whatever went wrong
@@ -183,7 +239,7 @@ class TimelineController(
     suspend fun retrySource(sourceId: String) = withContext(Dispatchers.IO) {
         val config = repository.sourceById(sourceId) ?: return@withContext
         syncOne(config, persistError = true)
-        _state.value = _state.value.copy(items = page())
+        _state.value = _state.value.copy(items = page(), cloudBackedHashes = repository.cloudBackedHashes())
     }
 
     /**

@@ -20,4 +20,5 @@ data class FSNode(
     @SerialName("su") val sharingUser: String? = null,
     @SerialName("sk") val shareKey: String? = null,
     @SerialName("s") val fileSize: Long? = null,
+    @SerialName("fa") val fa: String? = null,
 )

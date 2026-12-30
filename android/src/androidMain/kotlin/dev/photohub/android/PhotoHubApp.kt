@@ -15,6 +15,7 @@ class PhotoHubApp : Application() {
     override fun onCreate() {
         super.onCreate()
         AndroidPlatform.init(this)
+        AndroidPlatform.installCrashLogger()
         initKoin {
             androidContext(this@PhotoHubApp)
             // Platform-specific bindings the shared module declares but cannot

@@ -9,6 +9,8 @@ import dev.photohub.shared.platform.sha256OfFile
 import dev.photohub.shared.source.MediaTypes
 import dev.photohub.shared.source.drive.DriveApiException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.datetime.Instant
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
@@ -206,7 +208,18 @@ class UploadManager(
      * The pass stops early on an auth failure — every subsequent item would fail
      * the same way, and hammering a revoked grant risks rate limiting.
      */
+    // The periodic worker and a manual "Sync now" are separate WorkManager
+    // jobs that can run at the same time; without this lock both passes read
+    // the same QUEUED rows and upload duplicates. Waiting (not skipping)
+    // keeps the manual action effective once the running pass finishes.
+    private val runMutex = Mutex()
+
     suspend fun runPending(
+        target: UploadTarget,
+        onProgress: (completed: Int, total: Int, fileProgress: Float) -> Unit = { _, _, _ -> },
+    ): Stats = runMutex.withLock { runPendingLocked(target, onProgress) }
+
+    private suspend fun runPendingLocked(
         target: UploadTarget,
         onProgress: (completed: Int, total: Int, fileProgress: Float) -> Unit = { _, _, _ -> },
     ): Stats {
@@ -331,8 +344,9 @@ class UploadManager(
      * Queue counts for one cloud target, for the sources screen's sync status.
      *
      * RUNNING is folded into [QueueStatus.queued] rather than given its own
-     * field: the card only needs "is work still outstanding", not which
-     * single item is mid-upload.
+     * field: with [runMutex] there is at most one RUNNING row across the whole
+     * app at a time, and the card only needs "is work still outstanding", not
+     * which single item is mid-upload.
      */
     fun queueStatus(
         targetSourceId: String,

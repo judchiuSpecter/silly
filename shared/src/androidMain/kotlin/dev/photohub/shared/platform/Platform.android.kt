@@ -1,12 +1,14 @@
 package dev.photohub.shared.platform
 
 import android.app.Activity
+import android.app.RecoverableSecurityException
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
+import android.util.Log
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.NetworkType
@@ -38,7 +40,7 @@ object AndroidPlatform {
         appContext = context.applicationContext
     }
 
-    /** The foreground activity, needed for MediaStore's delete-consent dialog. */
+    /** The foreground activity, needed for MediaStore's delete/write-consent dialogs. */
     fun attachActivity(activity: Activity) {
         activityRef = java.lang.ref.WeakReference(activity)
     }
@@ -49,41 +51,160 @@ object AndroidPlatform {
 
     val currentActivity: Activity? get() = activityRef?.get()
 
-    private var nextDeleteRequestCode = 1000
+    /**
+     * Installs a crash handler that writes the stack trace to a file before
+     * the process dies, so a crash is readable afterwards (`adb pull`'s
+     * `filesDir/crashes`, or `adb shell run-as dev.photohub.android cat
+     * files/crashes/<name>`) even when no debugger was attached when it
+     * happened. Chains to the platform's default handler so Android still
+     * shows its own "app stopped" dialog and records the crash in its own
+     * logs as usual.
+     */
+    fun installCrashLogger() {
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            runCatching {
+                val dir = java.io.File(appContext.filesDir, "crashes").apply { mkdirs() }
+                // Keep only the handful of most recent crashes; this is a
+                // debugging aid, not a log archive.
+                dir.listFiles()?.sortedByDescending { it.lastModified() }?.drop(9)?.forEach { it.delete() }
+                val file = java.io.File(dir, "crash-${System.currentTimeMillis()}.txt")
+                file.writeText(
+                    buildString {
+                        appendLine("Thread: ${thread.name}")
+                        appendLine("Android: ${Build.VERSION.SDK_INT} (${Build.MODEL})")
+                        appendLine()
+                        appendLine(throwable.stackTraceToString())
+                    },
+                )
+                Log.e("PhotoHub", "Uncaught exception, saved to ${file.absolutePath}", throwable)
+            }
+            previous?.uncaughtException(thread, throwable)
+        }
+    }
+
+    // One counter for both consent dialogs keeps their request codes distinct;
+    // each result is routed to the map that registered it.
+    private var nextRequestCode = 1000
     private val deleteRequests = mutableMapOf<Int, CompletableDeferred<Boolean>>()
+    private val writeRequests = mutableMapOf<Int, CompletableDeferred<Boolean>>()
 
     /**
      * Deletes MediaStore items, asking the user through Android's own consent
-     * dialog on API 29+. We wait for the activity result before reporting success
+     * dialog on API 30+. We wait for the activity result before reporting success
      * so a cancelled dialog cannot leave the item marked as gone in our index.
+     *
+     * createDeleteRequest does not exist before API 30 (R) — calling it on API
+     * 29 (Q) throws NoSuchMethodError and crashes the app, so the direct-delete
+     * fallback must cover Q too, not just pre-Q.
      */
     suspend fun requestMediaDelete(uris: List<Uri>): Result<Unit> {
         val activity = currentActivity
             ?: return Result.failure(IllegalStateException("PhotoHub is not in the foreground"))
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-            return runCatching { uris.forEach { activity.contentResolver.delete(it, null, null) } }
+        return when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> {
+                val sender = MediaStore.createDeleteRequest(activity.contentResolver, uris)
+                awaitUserConsent(activity, sender.intentSender, deleteRequests)
+            }
+            // Q has no createDeleteRequest (added in R) but does throw
+            // RecoverableSecurityException when deleting an item this app did
+            // not create; its own action intent is the Q equivalent. Kept in
+            // its own method so devices below Q never have to resolve that
+            // class — Android verifies methods lazily, only when called.
+            Build.VERSION.SDK_INT == Build.VERSION_CODES.Q ->
+                deleteOnQ(activity, uris)
+            else ->
+                runCatching { uris.forEach { activity.contentResolver.delete(it, null, null) } }
         }
+    }
 
-        val sender = MediaStore.createDeleteRequest(activity.contentResolver, uris)
-        val code = nextDeleteRequestCode++
+    private suspend fun deleteOnQ(activity: Activity, uris: List<Uri>): Result<Unit> = try {
+        uris.forEach { activity.contentResolver.delete(it, null, null) }
+        Result.success(Unit)
+    } catch (security: RecoverableSecurityException) {
+        awaitUserConsent(activity, security.userAction.actionIntent.intentSender, deleteRequests)
+    } catch (t: Throwable) {
+        Log.e("PhotoHub", "Delete failed for $uris", t)
+        Result.failure(t)
+    }
+
+    private suspend fun awaitUserConsent(
+        activity: Activity,
+        intentSender: android.content.IntentSender,
+        requests: MutableMap<Int, CompletableDeferred<Boolean>>,
+    ): Result<Unit> {
+        val code = nextRequestCode++
         val deferred = CompletableDeferred<Boolean>()
-        deleteRequests[code] = deferred
+        requests[code] = deferred
         try {
-            activity.startIntentSenderForResult(sender.intentSender, code, null, 0, 0, 0)
+            activity.startIntentSenderForResult(intentSender, code, null, 0, 0, 0)
         } catch (t: Throwable) {
-            deleteRequests.remove(code)
+            requests.remove(code)
+            Log.e("PhotoHub", "Could not start consent dialog", t)
             return Result.failure(t)
         }
         return if (deferred.await()) {
             Result.success(Unit)
         } else {
-            Result.failure(IllegalStateException("Delete was cancelled"))
+            Result.failure(IllegalStateException("Cancelled by user"))
         }
     }
 
     /** Called by MainActivity.onActivityResult; returns true when we handled it. */
     fun onDeleteResult(requestCode: Int, resultCode: Int): Boolean {
         val deferred = deleteRequests.remove(requestCode) ?: return false
+        deferred.complete(resultCode == Activity.RESULT_OK)
+        return true
+    }
+
+    /**
+     * Grants write access to [uris], using Android's consent dialog on API 30+.
+     * Older versions have no write-request API, so the caller writes through the
+     * ContentResolver directly; opening the stream here confirms that is allowed.
+     *
+     * createWriteRequest does not exist before API 30 (R) — same NoSuchMethodError
+     * risk as [requestMediaDelete], so the direct-write fallback covers Q too.
+     */
+    suspend fun requestMediaWrite(uris: List<Uri>): Result<Unit> {
+        val activity = currentActivity
+            ?: return Result.failure(IllegalStateException("PhotoHub is not in the foreground"))
+        return when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> {
+                val sender = MediaStore.createWriteRequest(activity.contentResolver, uris)
+                awaitUserConsent(activity, sender.intentSender, writeRequests)
+            }
+            // Same createWriteRequest-is-R-only story as requestMediaDelete.
+            Build.VERSION.SDK_INT == Build.VERSION_CODES.Q ->
+                writeOnQ(activity, uris)
+            else ->
+                runCatching {
+                    uris.forEach { uri ->
+                        // "rw" checks write access without truncating the photo;
+                        // the caller opens the stream again to write the new bytes.
+                        val output = activity.contentResolver.openOutputStream(uri, "rw")
+                            ?: error("Cannot write $uri")
+                        output.close()
+                    }
+                }
+        }
+    }
+
+    private suspend fun writeOnQ(activity: Activity, uris: List<Uri>): Result<Unit> = try {
+        uris.forEach { uri ->
+            val output = activity.contentResolver.openOutputStream(uri, "rw") ?: error("Cannot write $uri")
+            output.close()
+        }
+        Result.success(Unit)
+    } catch (security: RecoverableSecurityException) {
+        awaitUserConsent(activity, security.userAction.actionIntent.intentSender, writeRequests)
+    } catch (t: Throwable) {
+        Log.e("PhotoHub", "Write check failed for $uris", t)
+        Result.failure(t)
+    }
+
+    /** Called by MainActivity.onActivityResult; returns true when we handled it. */
+    fun onWriteResult(requestCode: Int, resultCode: Int): Boolean {
+        val deferred = writeRequests.remove(requestCode) ?: return false
         deferred.complete(resultCode == Activity.RESULT_OK)
         return true
     }

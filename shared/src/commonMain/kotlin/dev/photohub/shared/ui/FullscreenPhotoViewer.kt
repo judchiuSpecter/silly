@@ -73,8 +73,10 @@ fun FullscreenPhotoViewer(
     onNext: () -> Unit = {},
     onDelete: () -> Unit = {},
     onMove: () -> Unit = {},
+    onEdit: (String?) -> Unit = {},
     onInfo: () -> Unit = {},
     canMove: Boolean = false,
+    canEdit: Boolean = false,
     busy: Boolean = false,
 ) {
     var imageModel by remember(item.id) { mutableStateOf(initialModel(item)) }
@@ -296,6 +298,11 @@ fun FullscreenPhotoViewer(
                 content = { Text("Delete", color = MaterialTheme.colorScheme.error) },
             )
             TextButton(
+                onClick = { onEdit(localModelRef(imageModel)) },
+                enabled = canEdit && !item.isVideoItem && !busy,
+                content = { Text("Edit") },
+            )
+            TextButton(
                 onClick = onMove,
                 enabled = canMove && !busy,
                 content = { Text("Move") },
@@ -394,6 +401,13 @@ private suspend fun shareableRef(
         ?: item.originalCachePath?.takeIf { File(it).exists() }
         ?: item.remoteThumbUrl?.takeIf { it.startsWith("content://") }
         ?: item.remoteId.takeIf { File(it).exists() }
+
+/** Converts the viewer's current local model into a renderer source reference. */
+private fun localModelRef(model: Any?): String? = when (model) {
+    is File -> model.absolutePath
+    is String -> model.takeUnless { it.startsWith("https://") || it.startsWith("http://") }
+    else -> null
+}
 
 /** Resolves what can be shown without a network request. */
 private fun initialModel(item: MediaItem): Any? {

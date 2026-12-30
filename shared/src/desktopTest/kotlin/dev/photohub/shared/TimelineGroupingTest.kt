@@ -33,6 +33,7 @@ class TimelineGroupingTest {
         syncState = "INDEXED",
         remoteThumbUrl = null,
         indexedAt = 0,
+        trashedAt = null,
     )
 
     /** 2026-01-02T00:00:00Z in epoch millis, used as a stable day boundary. */
