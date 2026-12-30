@@ -3,6 +3,7 @@ package dev.photohub.shared.source.mega
 import dev.carlsen.mega.model.Node
 import dev.carlsen.mega.util.CancellationToken
 import dev.photohub.shared.auth.MegaAccountFactory.Account
+import dev.photohub.shared.data.RemoteFileInfo
 import dev.photohub.shared.data.UploadTarget
 import dev.photohub.shared.platform.cacheDir
 import dev.photohub.shared.platform.displayName
@@ -32,6 +33,34 @@ class MegaUploadTarget(
 ) : UploadTarget {
 
     override val sourceId: String get() = account.sourceId
+
+    /**
+     * Walks the whole account tree once and returns every file's name+size.
+     *
+     * MEGA's SDK has already loaded the whole tree into memory (see the
+     * matching comment on [dev.photohub.shared.source.mega.MegaSource.list]),
+     * so this is a single in-memory walk, not a paginated network call — one
+     * walk per drain pass either way, which is what matters for cost.
+     */
+    override suspend fun listExisting(): List<RemoteFileInfo>? = runCatching {
+        val fs = account.mega.getFileSystem()
+        val excluded = setOfNotNull(fs.trash?.hash, fs.inbox?.hash)
+        val seen = HashSet<String>()
+        val items = mutableListOf<RemoteFileInfo>()
+
+        suspend fun walk(node: Node) {
+            if (!seen.add(node.hash) || node.hash in excluded) return
+            if (node.isFile) {
+                items += RemoteFileInfo(node.name, node.size)
+            } else {
+                for (child in account.mega.getChildren(node)) walk(child)
+            }
+        }
+
+        val roots = listOfNotNull(fs.root) + fs.sroots
+        for (root in roots) walk(root)
+        items
+    }.getOrNull()
 
     override suspend fun upload(
         local: String,

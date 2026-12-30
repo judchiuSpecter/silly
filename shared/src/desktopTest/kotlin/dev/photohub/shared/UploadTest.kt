@@ -8,6 +8,7 @@ import dev.photohub.shared.auth.OAuthTokenStore
 import dev.photohub.shared.auth.OAuthTokens
 import dev.photohub.shared.auth.ReauthRequiredException
 import dev.photohub.shared.auth.TokenProvider
+import dev.photohub.shared.data.RemoteFileInfo
 import dev.photohub.shared.data.UploadManager
 import dev.photohub.shared.data.UploadTarget
 import dev.photohub.shared.db.PhotoHubDatabase
@@ -245,8 +246,11 @@ class UploadManagerTest {
     private class FakeTarget(
         override val sourceId: String = "google_drive",
         val failWith: ((String) -> Throwable?)? = null,
+        /** What a reconciliation listing returns; null simulates a listing failure. */
+        val existing: List<RemoteFileInfo>? = emptyList(),
     ) : UploadTarget {
         val uploaded = mutableListOf<Pair<String, String>>()
+        var listExistingCalls = 0
 
         override suspend fun upload(
             local: String,
@@ -258,6 +262,11 @@ class UploadManagerTest {
             uploaded += local to remoteFolder
             onProgress(1f)
             return "remote-${uploaded.size}"
+        }
+
+        override suspend fun listExisting(): List<RemoteFileInfo>? {
+            listExistingCalls++
+            return existing
         }
     }
 
@@ -616,5 +625,71 @@ class UploadManagerTest {
 
         assertEquals(1L, status.unqueued)
         assertTrue(!status.isUpToDate, "empty queue + unqueued photo is not up to date")
+    }
+
+    @Test
+    fun remoteReconciliationSkipsAFreshInstallDuplicateWithoutUploading() = runTest {
+        // Simulates the uninstall/reinstall case: the local DB is empty (no
+        // DONE row for this content), but the file is already in the cloud
+        // under the same name and size.
+        val db = newDb().also { seedSource(it) }
+        val manager = UploadManager(db, now = { 1000L })
+        val dir = Files.createTempDirectory("q14").toFile()
+        val photo = tempPhoto(dir, "already-there.jpg", "content")
+        val size = File(photo).length()
+        manager.enqueue(photo, "google_drive")
+
+        val target = FakeTarget(existing = listOf(RemoteFileInfo("already-there.jpg", size)))
+        val stats = manager.runPending(target)
+
+        assertEquals(0, stats.uploaded)
+        assertEquals(1, stats.skippedDuplicate)
+        assertTrue(target.uploaded.isEmpty(), "a remote duplicate must not hit the network")
+        assertEquals(1L, db.uploadQueueQueries.countByState("SKIPPED_DUPLICATE").executeAsOne())
+        // One listing for the whole pass, not one per queued item.
+        assertEquals(1, target.listExistingCalls)
+    }
+
+    @Test
+    fun remoteReconciliationUploadsWhenNameOrSizeDoesNotMatch() = runTest {
+        val db = newDb().also { seedSource(it) }
+        val manager = UploadManager(db, now = { 1000L })
+        val dir = Files.createTempDirectory("q15").toFile()
+        val photo = tempPhoto(dir, "new.jpg", "content")
+        manager.enqueue(photo, "google_drive")
+
+        // Remote has a file with the same name but a different size, and a
+        // same-sized file under a different name — neither should match.
+        val target = FakeTarget(
+            existing = listOf(
+                RemoteFileInfo("new.jpg", 999_999L),
+                RemoteFileInfo("other.jpg", File(photo).length()),
+            ),
+        )
+        val stats = manager.runPending(target)
+
+        assertEquals(1, stats.uploaded)
+        assertEquals(0, stats.skippedDuplicate)
+        assertEquals(1, target.uploaded.size)
+    }
+
+    @Test
+    fun remoteReconciliationFailureStillUploads() = runTest {
+        // Listing must never block uploads: a transient network error reaching
+        // the cloud for reconciliation should fall back to local-only dedupe,
+        // not halt the drain pass.
+        val db = newDb().also { seedSource(it) }
+        val manager = UploadManager(db, now = { 1000L })
+        val dir = Files.createTempDirectory("q16").toFile()
+        val photo = tempPhoto(dir, "p.jpg", "content")
+        manager.enqueue(photo, "google_drive")
+
+        val target = FakeTarget(existing = null)
+        val stats = manager.runPending(target)
+
+        assertEquals(1, stats.uploaded)
+        assertEquals(0, stats.skippedDuplicate)
+        assertEquals(0, stats.failed)
+        assertEquals(1, target.uploaded.size)
     }
 }

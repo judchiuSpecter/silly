@@ -66,7 +66,7 @@ class DriveAccountFactory(
             tokens = tokens,
             api = api,
             uploader = uploader,
-            target = DriveUploadTarget(uploader, sourceId),
+            target = DriveUploadTarget(uploader, sourceId, api),
             link = DriveLinkCoordinator(
                 oauth = oauth,
                 tokens = tokens,

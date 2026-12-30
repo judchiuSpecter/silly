@@ -37,7 +37,26 @@ interface UploadTarget {
         mimeType: String,
         onProgress: (Float) -> Unit,
     ): String
+
+    /**
+     * Lists everything already stored for this target, for reconciling the
+     * local queue against the cloud before a drain pass starts uploading.
+     *
+     * This exists because local dedupe (`UploadManager.isAlreadyUploaded`)
+     * only sees DONE rows in the local DB — after an uninstall/reinstall that
+     * DB is empty, so a rescanned photo that is already in the cloud would be
+     * uploaded again as a duplicate. Returning the full remote listing lets
+     * the drain pass catch that case by (displayName, sizeBytes) instead.
+     *
+     * Returns null when the target has no cheap way to answer (default), in
+     * which case the caller must fall back to local-only dedupe rather than
+     * block uploads on it.
+     */
+    suspend fun listExisting(): List<RemoteFileInfo>? = null
 }
+
+/** Enough identity to match a local file against something already uploaded. */
+data class RemoteFileInfo(val displayName: String, val sizeBytes: Long)
 
 /**
  * Durable camera-upload queue.
@@ -195,6 +214,20 @@ class UploadManager(
             .filter { it.targetSourceId == target.sourceId }
         if (pending.isEmpty()) return Stats()
 
+        // Reconciles against what is actually in the cloud before uploading
+        // anything, so a fresh install (empty local DB, re-scanned photos
+        // already in the cloud) does not re-upload duplicates. Local dedupe
+        // above only sees DONE rows this device wrote itself. One listing for
+        // the whole pass, not per item — `target.listExisting()` already
+        // pages to completion. A failed or unsupported listing yields an
+        // empty index, which is exactly "fall back to local-only dedupe";
+        // it must never block uploads.
+        val remoteIndex: Set<Pair<String, Long>> = runCatching { target.listExisting() }
+            .getOrNull()
+            ?.map { it.displayName to it.sizeBytes }
+            ?.toSet()
+            ?: emptySet()
+
         var uploaded = 0
         var skipped = 0
         var failed = 0
@@ -213,6 +246,17 @@ class UploadManager(
 
             // Already in the cloud from a previous device or run.
             if (item.sha256 != null && isAlreadyUploaded(item.sha256, target.sourceId)) {
+                db.uploadQueueQueries.markSkippedDuplicate(now(), item.id)
+                skipped++
+                completed++
+                continue
+            }
+
+            // Same reconciliation, but for a fresh install: no DONE row exists
+            // locally at all, so the check above cannot catch it. Matched by
+            // (displayName, sizeBytes) since the remote listing has no local
+            // sha256 to compare against.
+            if ((displayName(item.localPath) to item.sizeBytes) in remoteIndex) {
                 db.uploadQueueQueries.markSkippedDuplicate(now(), item.id)
                 skipped++
                 completed++

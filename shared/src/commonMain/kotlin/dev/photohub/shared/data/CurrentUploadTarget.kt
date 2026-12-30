@@ -39,4 +39,15 @@ class CurrentUploadTarget(
             else -> drives.forSource(id).target.upload(local, remoteFolder, mimeType, onProgress)
         }
     }
+
+    /** Delegates to whichever target is actually current, same as [upload]. */
+    override suspend fun listExisting(): List<RemoteFileInfo>? {
+        val id = sourceId
+        if (id.isBlank()) return null
+        val config = repository.sourceById(id) ?: return null
+        return when (config.type) {
+            SourceType.MEGA -> megas.targetFor(config).listExisting()
+            else -> drives.forSource(id).target.listExisting()
+        }
+    }
 }
