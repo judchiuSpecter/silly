@@ -1247,11 +1247,24 @@ class Mega(
         try {
             val event = Json.decodeFromJsonElement<FSEvent>(evRaw)
             if (event.n == null) throw MegaException("No node hash found")
-            val node = fileSystem.hashLookup(event.n)
 
-            if (node?.parent != null) {
-                node.parent?.removeChild(node)
-                fileSystem.lookup.remove(node.hash)
+            // The lookup+mutate used to be split across two calls: hashLookup()
+            // (locked) followed by node.parent.removeChild() and
+            // fileSystem.lookup.remove() done unlocked after the lock was
+            // already released. Every repair iteration deletes exactly one
+            // old node, which the server echoes back as a "d" event straight
+            // into this path, so that unlocked write was racing every other
+            // coroutine's locked reads/writes of the same map on every single
+            // item - a plausible cause of nodes disappearing from the map
+            // that were never actually deleted on MEGA. Keep the whole
+            // read-then-mutate step under one lock, consistent with
+            // addFSNode's locking.
+            fileSystem.mutex.withLock {
+                val node = fileSystem.lookup[event.n]
+                if (node?.parent != null) {
+                    node.parent?.removeChild(node)
+                    fileSystem.lookup.remove(node.hash)
+                }
             }
         } catch (e: Exception) {
             throw MegaException("Failed to process delete node event: ${e.message}")
