@@ -54,27 +54,52 @@ class CameraUploadScanner(
         var skipped = 0
 
         for (sourceId in localSourceIds) {
-            val candidates = db.uploadQueueQueries
-                .selectUnqueuedLocalItems(sourceId, target.id, limit - queued)
-                .executeAsList()
+            // Page through candidates until [limit] are actually queued or
+            // the source is exhausted. A single bounded fetch starves: items
+            // that cannot be queued (unreadable bytes) stay "unqueued" and
+            // would be re-picked at the head of every pass, so older photos
+            // behind them never got a slot. Queued items leave the candidate
+            // set as they are enqueued, so the offset only advances past
+            // the items that were skipped and therefore remain in it.
+            var offset = 0L
+            while (queued < limit) {
+                val batchSize = limit - queued
+                val candidates = db.uploadQueueQueries
+                    .selectUnqueuedLocalItems(sourceId, target.id, batchSize, offset)
+                    .executeAsList()
+                if (candidates.isEmpty()) break
 
-            for (candidate in candidates) {
-                // Prefer the content URI / local URI the indexer recorded, since
-                // on Android that is the only reference that can be opened.
-                val ref = candidate.remoteThumbUrl ?: candidate.remoteId
+                var skippedInBatch = 0
+                for (candidate in candidates) {
+                    // Prefer the content URI / local URI the indexer recorded, since
+                    // on Android that is the only reference that can be opened.
+                    val ref = candidate.remoteThumbUrl ?: candidate.remoteId
 
-                val added = uploads.enqueueRef(
-                    ref = ref,
-                    targetSourceId = target.id,
-                    // Folder is derived from capture time, not from when the
-                    // upload happens, so a backlog still files by the right month.
-                    remoteFolder = uploads.remoteFolderFor(
-                        epochMs = candidate.dateTaken,
-                        local = ref,
-                        root = UploadManager.DEFAULT_ROOT,
-                    ),
-                )
-                if (added) queued++ else skipped++
+                    val result = uploads.enqueueRef(
+                        ref = ref,
+                        targetSourceId = target.id,
+                        // Folder is derived from capture time, not from when the
+                        // upload happens, so a backlog still files by the right month.
+                        remoteFolder = uploads.remoteFolderFor(
+                            epochMs = candidate.dateTaken,
+                            local = ref,
+                            root = UploadManager.DEFAULT_ROOT,
+                        ),
+                    )
+                    when (result) {
+                        UploadManager.EnqueueResult.QUEUED -> queued++
+                        UploadManager.EnqueueResult.SKIPPED_RECORDED -> skipped++
+                        UploadManager.EnqueueResult.SKIPPED_UNRECORDED -> {
+                            skipped++
+                            // Still in the candidate set; page past it.
+                            skippedInBatch++
+                        }
+                    }
+                }
+                offset += skippedInBatch
+                // A short batch means the candidate set is exhausted; a full
+                // batch of skips still advances via the offset.
+                if (candidates.size < batchSize) break
             }
 
             if (queued >= limit) break

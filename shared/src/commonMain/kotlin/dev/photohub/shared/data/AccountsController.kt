@@ -35,6 +35,7 @@ class AccountsController(
     private val megas: MegaAccounts,
     private val nas: NasAccounts,
     private val oauthConfig: GoogleOAuthConfig,
+    private val uploads: UploadManager,
     private val scheduler: BackgroundScheduler = BackgroundScheduler(),
     /** Overridable so tests can use predictable ids. */
     private val generateSourceId: () -> String = { newDriveSourceId() },
@@ -75,6 +76,8 @@ class AccountsController(
          * source at any time. Cleared by [retrySource].
          */
         val syncError: String? = null,
+        /** Queued/running/failed/unqueued camera-upload counts, non-zero only for the upload target. */
+        val queueStatus: UploadManager.QueueStatus = UploadManager.QueueStatus(),
     )
 
     data class State(
@@ -158,8 +161,18 @@ class AccountsController(
         scheduler.setCameraUploadEnabled(repository.uploadTarget()?.enabled == true)
     }
 
-    /** Explicit "upload now", for when the user does not want to wait. */
-    fun uploadNow() = scheduler.requestUploadNow()
+    /**
+     * Explicit "upload now", for when the user does not want to wait.
+     *
+     * Also the one path that requeues FAILED items: an explicit tap means
+     * "try again, including the ones that gave up", while the periodic
+     * pass must not keep resurrecting permanently failing items unasked.
+     */
+    fun uploadNow() {
+        repository.uploadTarget()?.let { uploads.requeueFailed(it.id) }
+        scheduler.requestUploadNow()
+        publish()
+    }
 
     /**
      * Runs the Google sign-in flow for a new or previously disconnected source.
@@ -496,6 +509,16 @@ class AccountsController(
                 quota = quotas[source.id],
                 error = errors[source.id],
                 syncError = source.lastSyncError,
+                queueStatus = if (source.isUploadTarget) {
+                    uploads.queueStatus(
+                        source.id,
+                        localSourceIds = configured
+                            .filter { it.type == SourceType.LOCAL }
+                            .map { it.id },
+                    )
+                } else {
+                    UploadManager.QueueStatus()
+                },
             )
         }.toMutableList()
 

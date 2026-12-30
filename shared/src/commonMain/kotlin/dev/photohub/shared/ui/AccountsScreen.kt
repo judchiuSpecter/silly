@@ -66,6 +66,8 @@ fun AccountsScreen(
     onThemeModeChange: (ThemeMode) -> Unit,
     confirmDelete: Boolean = true,
     onConfirmDeleteChange: (Boolean) -> Unit = {},
+    maxUploadsPerHour: Int = 300,
+    onMaxUploadsPerHourChange: (Int) -> Unit = {},
     onRetrySource: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -171,6 +173,10 @@ fun AccountsScreen(
         ActionsCard(
             confirmDelete = confirmDelete,
             onConfirmDeleteChange = onConfirmDeleteChange,
+        )
+        UploadRateCard(
+            maxUploadsPerHour = maxUploadsPerHour,
+            onChange = onMaxUploadsPerHourChange,
         )
     }
 
@@ -429,6 +435,9 @@ private fun SourceCard(
                             }
                         }
                     }
+                    if (account.isUploadTarget) {
+                        SyncStatusRow(account.queueStatus)
+                    }
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -684,6 +693,60 @@ private fun CloudCleanupCard() {
             for (step in steps) {
                 Text(step, style = MaterialTheme.typography.bodyMedium)
             }
+        }
+    }
+}
+
+/**
+ * "Is it syncing right now, and how much is left" for the current Local
+ * Photo Sync target. Pure counts rather than a spinner: on Android the
+ * worker can be running while this screen is not even open, so the number
+ * itself — not an animation only visible while watched — is what tells the
+ * user it did something.
+ */
+@Composable
+private fun SyncStatusRow(status: dev.photohub.shared.data.UploadManager.QueueStatus) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        when {
+            status.isSyncing -> {
+                CircularProgressIndicator(Modifier.size(16.dp))
+                Text(
+                    "  Syncing ${status.queued} photo${if (status.queued == 1L) "" else "s"}…",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            // "Up to date" only when nothing is queued, failed, or still
+            // waiting for the scanner to queue it. It used to show whenever
+            // the queue was empty, even with photos never offered.
+            status.isUpToDate -> Text(
+                "Up to date",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            status.unqueued > 0 -> Text(
+                "${status.unqueued} photo${if (status.unqueued == 1L) "" else "s"} not yet queued",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            else -> Text(
+                "Not synced",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        if (status.failed > 0) {
+            Text(
+                "  ·  ${status.failed} failed",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
+        if (status.isSyncing && status.unqueued > 0) {
+            Text(
+                "  ·  ${status.unqueued} not yet queued",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
     }
 }
@@ -1033,6 +1096,42 @@ private fun ActionsCard(
                     )
                 }
                 Switch(checked = confirmDelete, onCheckedChange = onConfirmDeleteChange)
+            }
+        }
+    }
+}
+
+/**
+ * Camera-upload pacing cap. Presets rather than a free-form number: the
+ * useful choices are "gentle", "moderate", "fast", and "off", and a preset
+ * cannot be fat-fingered into 3/hour.
+ */
+@Composable
+private fun UploadRateCard(
+    maxUploadsPerHour: Int,
+    onChange: (Int) -> Unit,
+) {
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Photo sync rate", style = MaterialTheme.typography.titleMedium)
+            Text(
+                "Uploads are paced evenly to at most this many photos per hour.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                for ((label, cap) in listOf(
+                    "60/hr" to 60,
+                    "120/hr" to 120,
+                    "300/hr" to 300,
+                    "No limit" to 0,
+                )) {
+                    if (cap == maxUploadsPerHour) {
+                        Button(onClick = { onChange(cap) }) { Text(label) }
+                    } else {
+                        OutlinedButton(onClick = { onChange(cap) }) { Text(label) }
+                    }
+                }
             }
         }
     }

@@ -8,6 +8,7 @@ import dev.photohub.shared.platform.fileSystem
 import dev.photohub.shared.platform.sha256OfFile
 import dev.photohub.shared.source.MediaTypes
 import dev.photohub.shared.source.drive.DriveApiException
+import kotlinx.coroutines.delay
 import kotlinx.datetime.Instant
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
@@ -52,7 +53,42 @@ interface UploadTarget {
 class UploadManager(
     private val db: PhotoHubDatabase,
     private val now: () -> Long,
+    /**
+     * Cap on upload starts per hour; <= 0 means unlimited. Read per upload
+     * so a settings change takes effect on the next item, not next restart.
+     */
+    private val maxUploadsPerHour: () -> Int = { DEFAULT_MAX_UPLOADS_PER_HOUR },
+    /** Injectable so tests can pace against a fake clock instead of waiting. */
+    private val delayMillis: suspend (Long) -> Unit = { delay(it) },
 ) {
+    /**
+     * When the last upload started, for pacing. In-memory only: after a
+     * restart the first upload goes immediately, which is one extra photo
+     * against the cap — not worth a schema change to prevent.
+     */
+    private var lastUploadStartMs: Long? = null
+
+    /**
+     * Waits until starting another upload respects the hourly cap.
+     *
+     * Simple pacing rather than a burst-allowing token bucket: uploads are
+     * spread evenly (300/hour = one start every 12s), so the cap holds over
+     * any window, not just clock hours. Tradeoff: the delay happens inside
+     * the pass, so a WorkManager pass with a big backlog runs long and may
+     * be stopped by the OS — the queue is durable, so the next pass resumes
+     * where it left off, still paced.
+     */
+    private suspend fun paceUploadStart() {
+        val cap = maxUploadsPerHour()
+        if (cap <= 0) return
+        val intervalMs = 3_600_000L / cap
+        val last = lastUploadStartMs
+        if (last != null) {
+            val waitMs = last + intervalMs - now()
+            if (waitMs > 0) delayMillis(waitMs)
+        }
+        lastUploadStartMs = now()
+    }
     data class Stats(
         val uploaded: Int = 0,
         val skippedDuplicate: Int = 0,
@@ -74,7 +110,25 @@ class UploadManager(
         local: String,
         targetSourceId: String,
         remoteFolder: String? = null,
-    ): Boolean = enqueueRef(local, targetSourceId, remoteFolder)
+    ): Boolean = enqueueRef(local, targetSourceId, remoteFolder) == EnqueueResult.QUEUED
+
+    /** What an enqueue attempt did, for callers paging through candidates. */
+    enum class EnqueueResult {
+        QUEUED,
+
+        /**
+         * Not queued, but a queue row now exists for this path (duplicate
+         * content, or already queued), so it leaves the scanner's
+         * candidate set.
+         */
+        SKIPPED_RECORDED,
+
+        /**
+         * Not queued and no row was written (bytes unreadable), so the
+         * item stays in the scanner's candidate set.
+         */
+        SKIPPED_UNRECORDED,
+    }
 
     /**
      * Queues a media reference, which on Android may be a `content://` URI
@@ -88,8 +142,8 @@ class UploadManager(
         ref: String,
         targetSourceId: String,
         remoteFolder: String? = null,
-    ): Boolean {
-        val size = fileSize(ref) ?: return false
+    ): EnqueueResult {
+        val size = fileSize(ref) ?: return EnqueueResult.SKIPPED_UNRECORDED
 
         val hash = sha256OfFile(ref)
         val id = "$targetSourceId:${hash ?: ref}"
@@ -104,7 +158,26 @@ class UploadManager(
             targetRemotePath = remoteFolder,
             queuedAt = now(),
         )
-        return db.uploadQueueQueries.countByState("QUEUED").executeAsOne() > before
+        val added = db.uploadQueueQueries.countByState("QUEUED").executeAsOne() > before
+        if (!added && hash != null) {
+            // Identical content is already queued/done for this target under
+            // another path (the INSERT was ignored on the hash index). Leave
+            // a SKIPPED_DUPLICATE row for *this* path so the scanner stops
+            // re-offering it every pass and starving older photos behind it.
+            // Keyed by path, not hash: the hash index already holds the
+            // original. A same-path re-enqueue inserts nothing (same id),
+            // which is fine — that path already has its row.
+            db.uploadQueueQueries.enqueueSkippedDuplicate(
+                id = "$targetSourceId:dup:$ref",
+                localPath = ref,
+                sizeBytes = size,
+                targetSourceId = targetSourceId,
+                targetRemotePath = remoteFolder,
+                queuedAt = now(),
+                finishedAt = now(),
+            )
+        }
+        return if (added) EnqueueResult.QUEUED else EnqueueResult.SKIPPED_RECORDED
     }
 
     /**
@@ -146,6 +219,7 @@ class UploadManager(
                 continue
             }
 
+            paceUploadStart()
             db.uploadQueueQueries.markRunning(item.id)
 
             val folder = item.targetRemotePath
@@ -187,6 +261,20 @@ class UploadManager(
         return Stats(uploaded, skipped, failed)
     }
 
+    /**
+     * Gives FAILED items for [targetSourceId] a fresh set of attempts.
+     *
+     * Called from the manual "Sync now" action only. FAILED is otherwise
+     * terminal — the scanner never re-offers an item that has a queue row —
+     * so without this, a photo that exhausted its attempts (or hit a
+     * non-retryable error) would silently never sync. Periodic passes do
+     * not call this: a permanently failing item should not burn a fresh
+     * set of attempts every six hours unasked.
+     */
+    fun requeueFailed(targetSourceId: String) {
+        db.uploadQueueQueries.requeueFailedForTarget(targetSourceId)
+    }
+
     /** Items still waiting to upload, for deciding whether to run another pass. */
     fun pendingCount(): Long =
         db.uploadQueueQueries.countByState("QUEUED").executeAsOne()
@@ -194,6 +282,40 @@ class UploadManager(
     /** Counts by state, for the accounts/status UI. */
     fun countByState(state: String): Long =
         db.uploadQueueQueries.countByState(state).executeAsOne()
+
+    /**
+     * Queue counts for one cloud target, for the sources screen's sync status.
+     *
+     * RUNNING is folded into [QueueStatus.queued] rather than given its own
+     * field: the card only needs "is work still outstanding", not which
+     * single item is mid-upload.
+     */
+    fun queueStatus(
+        targetSourceId: String,
+        localSourceIds: List<String> = emptyList(),
+    ): QueueStatus = QueueStatus(
+        queued = db.uploadQueueQueries.countByStateForTarget(targetSourceId, "QUEUED").executeAsOne() +
+            db.uploadQueueQueries.countByStateForTarget(targetSourceId, "RUNNING").executeAsOne(),
+        failed = db.uploadQueueQueries.countByStateForTarget(targetSourceId, "FAILED").executeAsOne(),
+        // Local photos the scanner has not queued yet. Without this the UI
+        // said "Up to date" whenever the queue happened to be empty, even
+        // with a backlog the scanner had not reached.
+        unqueued = localSourceIds.sumOf { localId ->
+            db.uploadQueueQueries.countUnqueuedLocalItems(localId, targetSourceId).executeAsOne()
+        },
+    )
+
+    data class QueueStatus(
+        val queued: Long = 0,
+        val failed: Long = 0,
+        /** Local photos not yet offered to this target by the scanner. */
+        val unqueued: Long = 0,
+    ) {
+        val isSyncing: Boolean get() = queued > 0
+
+        /** Only true when there is genuinely nothing left to sync. */
+        val isUpToDate: Boolean get() = queued == 0L && failed == 0L && unqueued == 0L
+    }
 
     /** True when this content already reached the cloud. */
     private fun isAlreadyUploaded(sha256: String, targetSourceId: String): Boolean =
@@ -234,5 +356,8 @@ class UploadManager(
 
         /** Transient failures get a few passes before being written off. */
         const val MAX_ATTEMPTS = 5
+
+        /** Default pacing cap; the user-facing setting overrides this. */
+        const val DEFAULT_MAX_UPLOADS_PER_HOUR = 300
     }
 }

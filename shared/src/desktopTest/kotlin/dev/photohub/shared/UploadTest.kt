@@ -532,4 +532,89 @@ class UploadManagerTest {
         // this documents that unhashed rows are never silently dropped.
         assertEquals(1, target.uploaded.size)
     }
+
+    @Test
+    fun requeueFailedGivesFailedItemsAFreshSetOfAttempts() = runTest {
+        val db = newDb().also { seedSource(it) }
+        val manager = UploadManager(db, now = { 1000L }, maxUploadsPerHour = { 0 })
+        val dir = Files.createTempDirectory("q11").toFile()
+        manager.enqueue(tempPhoto(dir, "p.jpg", "x"), "google_drive")
+        val row = db.uploadQueueQueries.selectByState("QUEUED").executeAsList().single()
+        db.uploadQueueQueries.markFailed("boom", 2000L, row.id)
+
+        // A normal pass leaves FAILED alone…
+        manager.runPending(FakeTarget())
+        assertEquals(1L, db.uploadQueueQueries.countByState("FAILED").executeAsOne())
+
+        // …until the manual requeue, which resets attempts and error.
+        manager.requeueFailed("google_drive")
+        val requeued = db.uploadQueueQueries.selectByState("QUEUED").executeAsList().single()
+        assertEquals(0L, requeued.attempts)
+        assertEquals(null, requeued.lastError)
+
+        val target = FakeTarget()
+        assertEquals(1, manager.runPending(target).uploaded)
+    }
+
+    @Test
+    fun uploadsArePacedToTheHourlyCap() = runTest {
+        val db = newDb().also { seedSource(it) }
+        var clock = 0L
+        val waits = mutableListOf<Long>()
+        // 3600/hour = one upload start per second.
+        val manager = UploadManager(
+            db,
+            now = { clock },
+            maxUploadsPerHour = { 3600 },
+            delayMillis = { ms -> waits += ms; clock += ms },
+        )
+        val dir = Files.createTempDirectory("q12").toFile()
+        repeat(3) { manager.enqueue(tempPhoto(dir, "p$it.jpg", "c$it"), "google_drive") }
+
+        manager.runPending(FakeTarget())
+
+        // First upload starts immediately; the next two wait one interval each.
+        assertEquals(listOf(1000L, 1000L), waits)
+    }
+
+    @Test
+    fun zeroCapMeansUnlimited() = runTest {
+        val db = newDb().also { seedSource(it) }
+        val waits = mutableListOf<Long>()
+        val manager = UploadManager(
+            db,
+            now = { 0L },
+            maxUploadsPerHour = { 0 },
+            delayMillis = { waits += it },
+        )
+        val dir = Files.createTempDirectory("q13").toFile()
+        repeat(3) { manager.enqueue(tempPhoto(dir, "p$it.jpg", "c$it"), "google_drive") }
+
+        manager.runPending(FakeTarget())
+
+        assertTrue(waits.isEmpty(), "unlimited must not pace: $waits")
+    }
+
+    @Test
+    fun queueStatusCountsLocalPhotosNotYetQueued() = runTest {
+        val db = newDb().also { seedSource(it) }
+        db.sourceQueries.upsert(
+            id = "local", type = "LOCAL", displayName = "This device", enabled = 1,
+            isUploadTarget = 0, configJson = "{}", lastSyncedAt = null, sortOrder = 0,
+            lastSyncError = null,
+        )
+        db.mediaItemQueries.upsert(
+            id = "local:a.jpg", sourceId = "local", remoteId = "/a.jpg",
+            displayName = "a.jpg", mimeType = "image/jpeg", isVideo = 0, sizeBytes = 1,
+            width = null, height = null, dateTaken = 1L, contentHash = null,
+            thumbCachePath = null, originalCachePath = null, syncState = "INDEXED",
+            remoteThumbUrl = "/a.jpg", indexedAt = 1L,
+        )
+        val manager = UploadManager(db, now = { 1000L })
+
+        val status = manager.queueStatus("google_drive", localSourceIds = listOf("local"))
+
+        assertEquals(1L, status.unqueued)
+        assertTrue(!status.isUpToDate, "empty queue + unqueued photo is not up to date")
+    }
 }

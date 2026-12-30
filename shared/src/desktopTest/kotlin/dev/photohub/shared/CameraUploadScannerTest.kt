@@ -181,4 +181,27 @@ class CameraUploadScannerTest {
             "distinct photo starved by an un-queueable duplicate; queued=${queued.map { it.localPath.substringAfterLast('/') }}",
         )
     }
+
+    @Test
+    fun unreadableNewestPhotosDoNotStarveOlderOnes() = runTest {
+        // Items whose bytes cannot be read stay "unqueued" (no queue row is
+        // written), so a single bounded fetch re-picks them at the head of
+        // every pass. The scan must page past them within one pass.
+        val db = newDb().also { seedLocalSource(it); seedDrive(it) }
+        val dir = Files.createTempDirectory("cam7").toFile()
+        // Newest two are indexed but their files are gone.
+        val gone1 = indexPhoto(db, dir, "gone1.jpg", "x", dateTaken = 9_000L)
+        val gone2 = indexPhoto(db, dir, "gone2.jpg", "y", dateTaken = 8_000L)
+        indexPhoto(db, dir, "old.jpg", "distinct", dateTaken = 1_000L)
+        gone1.delete(); gone2.delete()
+
+        val result = scanner(db).scan(limit = 2)
+
+        assertEquals(1, result.queued)
+        val queued = db.uploadQueueQueries.selectByState("QUEUED").executeAsList()
+        assertTrue(
+            queued.any { it.localPath.endsWith("old.jpg") },
+            "older photo starved by unreadable newest items; queued=${queued.map { it.localPath }}",
+        )
+    }
 }

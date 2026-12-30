@@ -32,6 +32,11 @@ SELECT * FROM UploadQueue WHERE id = ?;
 countByState:
 SELECT COUNT(*) FROM UploadQueue WHERE state = ?;
 
+-- Scoped to one target, for the sources screen's "is it syncing / how much is
+-- left" status, which cares about a single cloud account, not the whole queue.
+countByStateForTarget:
+SELECT COUNT(*) FROM UploadQueue WHERE targetSourceId = ? AND state = ?;
+
 enqueue:
 INSERT OR IGNORE INTO UploadQueue(
     id, localPath, sha256, sizeBytes, targetSourceId, targetRemotePath,
@@ -50,6 +55,25 @@ UPDATE UploadQueue SET state = 'FAILED', attempts = attempts + 1, lastError = ?,
 markRetry:
 UPDATE UploadQueue SET state = 'QUEUED', attempts = attempts + 1, lastError = ? WHERE id = ?;
 
+-- Manual "Sync now" only: a FAILED row is otherwise terminal (the scanner's
+-- anti-join below excludes it forever), so an explicit user action is the
+-- one path that gives it a fresh set of attempts. Periodic passes must not
+-- run this, or a permanently failing item would burn attempts every window.
+requeueFailedForTarget:
+UPDATE UploadQueue
+SET state = 'QUEUED', attempts = 0, lastError = NULL, finishedAt = NULL
+WHERE targetSourceId = ? AND state = 'FAILED';
+
+-- Records that this exact path's content is already queued/done for the
+-- target under another path. Without a row, the scanner anti-join keeps
+-- re-offering the duplicate every pass. sha256 stays NULL because the
+-- unique (sha256, targetSourceId) index already holds the original's hash.
+enqueueSkippedDuplicate:
+INSERT OR IGNORE INTO UploadQueue(
+    id, localPath, sha256, sizeBytes, targetSourceId, targetRemotePath,
+    state, attempts, lastError, queuedAt, finishedAt
+) VALUES (?, ?, NULL, ?, ?, ?, 'SKIPPED_DUPLICATE', 0, NULL, ?, ?);
+
 -- Local items that have never been offered to this cloud.
 --
 -- The anti-join is on localPath because that is the only link back to the file:
@@ -64,8 +88,20 @@ WHERE m.sourceId = ?
       WHERE q.targetSourceId = ?
         AND (q.localPath = m.remoteThumbUrl OR q.localPath = m.remoteId)
   )
-ORDER BY m.dateTaken DESC
-LIMIT ?;
+ORDER BY m.dateTaken DESC, m.id DESC
+LIMIT ? OFFSET ?;
+
+-- How many local items have never been offered to this target. The status
+-- line needs this: QUEUED = 0 alone does not mean everything is synced.
+countUnqueuedLocalItems:
+SELECT COUNT(*)
+FROM MediaItem m
+WHERE m.sourceId = ?
+  AND NOT EXISTS (
+      SELECT 1 FROM UploadQueue q
+      WHERE q.targetSourceId = ?
+        AND (q.localPath = m.remoteThumbUrl OR q.localPath = m.remoteId)
+  );
 
 markSkippedDuplicate:
 UPDATE UploadQueue SET state = 'SKIPPED_DUPLICATE', finishedAt = ? WHERE id = ?;

@@ -72,14 +72,21 @@ val sharedModule = module {
     // NAS archive: read-only, password-authenticated SFTP, one connection per call.
     single<NasAccounts> { NasAccountFactory(credentials = get()) }
 
-    single { UploadManager(get(), now = { nowEpochMs() }) }
+    single {
+        val settings = get<SettingsStore>()
+        UploadManager(
+            get(),
+            now = { nowEpochMs() },
+            maxUploadsPerHour = { settings.settings.value.maxUploadsPerHour },
+        )
+    }
     single { FullscreenImageController(get(), get(), get()) }
     single {
         val images = get<FullscreenImageController>()
         MediaInfoController(get(), ensureOriginal = { item -> images.ensureOriginal(item) })
     }
     single { PhotoActionsController(get(), get()) }
-    single { AccountsController(get(), get(), get(), get(), get()) }
+    single { AccountsController(get(), get(), get(), get(), get(), get()) }
     single { ArchiveController(get(), get(), get(), get(), get()) }
     single { CameraUploadScanner(get(), get(), get()) }
 

@@ -314,6 +314,8 @@ fun App(
                                 onThemeModeChange = settings::setThemeMode,
                                 confirmDelete = prefs.confirmDelete,
                                 onConfirmDeleteChange = settings::setConfirmDelete,
+                                maxUploadsPerHour = prefs.maxUploadsPerHour,
+                                onMaxUploadsPerHourChange = settings::setMaxUploadsPerHour,
                                 onRetrySource = { id -> controller.requestRetrySource(id) },
                                 modifier = Modifier.fillMaxSize(),
                             )

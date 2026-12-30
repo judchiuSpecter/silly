@@ -23,6 +23,7 @@ private data class SettingsFile(
     val themeMode: String = ThemeMode.SYSTEM.name,
     val confirmDelete: Boolean = true,
     val showTileInfo: Boolean = true,
+    val maxUploadsPerHour: Int = UploadManager.DEFAULT_MAX_UPLOADS_PER_HOUR,
 )
 
 /** User preferences, as the UI consumes them. */
@@ -32,6 +33,8 @@ data class Settings(
     val confirmDelete: Boolean = true,
     /** Show the per-tile info button; the viewer always keeps its own. */
     val showTileInfo: Boolean = true,
+    /** Camera-upload pacing cap, in upload starts per hour; 0 = unlimited. */
+    val maxUploadsPerHour: Int = UploadManager.DEFAULT_MAX_UPLOADS_PER_HOUR,
 )
 
 /**
@@ -65,6 +68,10 @@ class SettingsStore(
         update { it.copy(showTileInfo = show) }
     }
 
+    fun setMaxUploadsPerHour(cap: Int) {
+        update { it.copy(maxUploadsPerHour = cap.coerceAtLeast(0)) }
+    }
+
     private fun update(transform: (Settings) -> Settings) {
         val next = transform(_settings.value)
         if (next == _settings.value) return
@@ -86,6 +93,7 @@ class SettingsStore(
                 ?: ThemeMode.SYSTEM,
             confirmDelete = parsed.confirmDelete,
             showTileInfo = parsed.showTileInfo,
+            maxUploadsPerHour = parsed.maxUploadsPerHour.coerceAtLeast(0),
         )
     }
 
@@ -102,6 +110,7 @@ class SettingsStore(
                             themeMode = settings.themeMode.name,
                             confirmDelete = settings.confirmDelete,
                             showTileInfo = settings.showTileInfo,
+                            maxUploadsPerHour = settings.maxUploadsPerHour,
                         ),
                     ),
                 )
