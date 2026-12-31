@@ -236,6 +236,11 @@ class LocalControlApi(
      * per remaining item, so it is meant to be run by hand (or from a script)
      * rather than on any schedule. `limit` bounds how many items are scanned
      * in one call, so a very large backlog can be worked through in batches.
+     *
+     * Writes `mega-date-backfill-progress.txt` after every item (one line,
+     * overwritten each time) so an external watchdog can detect a stalled
+     * call and restart the app without needing to inspect the database —
+     * the same role [backfillThumbnails]'s republish plays for the UI.
      */
     private fun backfillMegaDates(ex: HttpExchange): String {
         require(ex.requestMethod.equals("POST", ignoreCase = true)) { "POST required" }
@@ -243,7 +248,13 @@ class LocalControlApi(
         val req = parseJsonMap(body)
         val sourceId = req["sourceId"]?.asString() ?: error("sourceId required")
         val limit = req["limit"]?.asInt() ?: Int.MAX_VALUE
-        val stats = runBlocking { timeline.backfillMegaDatesFromExif(sourceId, limit) }
+        val progressFile = File(System.getProperty("user.home"), ".local/share/PhotoHub/mega-date-backfill-progress.txt")
+        progressFile.parentFile?.mkdirs()
+        val stats = runBlocking {
+            timeline.backfillMegaDatesFromExif(sourceId, limit) { scanned ->
+                runCatching { progressFile.writeText("scanned=$scanned at=${System.currentTimeMillis()}\n") }
+            }
+        }
         return obj(
             "ok" to "true",
             "scanned" to stats.scanned.toString(),

@@ -244,11 +244,12 @@ class TimelineController(
     suspend fun backfillMegaDatesFromExif(
         sourceId: String,
         limit: Int = Int.MAX_VALUE,
+        onProgress: (scanned: Int) -> Unit = {},
     ): MegaSource.DateBackfillStats = withContext(Dispatchers.IO) {
         val config = repository.sourceById(sourceId) ?: error("Unknown source: $sourceId")
         require(config.type == SourceType.MEGA) { "${config.type} has no EXIF date backfill" }
         val source = sources.create(config) as? MegaSource ?: error("Could not connect to ${config.displayName}")
-        source.backfillDatesFromExif(limit).getOrThrow()
+        source.backfillDatesFromExif(limit, onProgress).getOrThrow()
     }
 
     /**
