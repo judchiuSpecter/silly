@@ -136,6 +136,34 @@ class PhotoActionsController(
     /** Brings a trashed item back into the timeline; a no-op if it was not trashed. */
     fun restore(item: MediaItem) = repository.restoreFromTrash(item.id)
 
+    /**
+     * On-device originals that already have a confirmed copy on at least one
+     * cloud source, for the Settings "free up space" card's count. Same set
+     * [deleteCloudBackedLocalCopies] would act on.
+     */
+    fun cloudBackedLocalItems(): List<MediaItem> = repository.localCloudBackedItems()
+
+    /**
+     * Soft-deletes every on-device original that already has a copy on at
+     * least one cloud source — "remove photos already backed up" from
+     * Settings. Reuses [delete]: same Trash window and undo path as deleting
+     * from the timeline, just batched and pre-filtered to cloud-backed items.
+     */
+    suspend fun deleteCloudBackedLocalCopies(): Result<Outcome> {
+        val items = repository.localCloudBackedItems()
+        if (items.isEmpty()) return Result.success(Outcome())
+        return delete(items)
+    }
+
+    /** Starts [deleteCloudBackedLocalCopies] outside Compose's scope. */
+    fun requestDeleteCloudBackedLocalCopies(onComplete: () -> Unit = {}) {
+        if (actionJob?.isActive == true || _state.value.running) return
+        actionJob = actionScope.launch {
+            deleteCloudBackedLocalCopies()
+            withContext(Dispatchers.Main) { onComplete() }
+        }
+    }
+
     /** Everything currently in Trash, most-recently-trashed first. */
     fun trashedItems(): List<MediaItem> = repository.trashedItems()
 

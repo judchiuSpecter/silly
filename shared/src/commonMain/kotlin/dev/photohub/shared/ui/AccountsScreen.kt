@@ -46,6 +46,7 @@ import dev.photohub.shared.data.AccountsController
 import dev.photohub.shared.data.AccountsController.LinkState
 import dev.photohub.shared.data.AccountsController.SourceAccount
 import dev.photohub.shared.data.ArchiveController
+import dev.photohub.shared.data.PhotoActionsController
 import dev.photohub.shared.data.ThemeMode
 import dev.photohub.shared.model.LocalSourceConfig
 import dev.photohub.shared.model.SourceType
@@ -74,6 +75,7 @@ import kotlin.time.Clock
 fun AccountsScreen(
     controller: AccountsController,
     archiveController: ArchiveController? = null,
+    photoActions: PhotoActionsController? = null,
     themeMode: ThemeMode,
     onThemeModeChange: (ThemeMode) -> Unit,
     confirmDelete: Boolean = true,
@@ -230,6 +232,10 @@ fun AccountsScreen(
         }
 
         CloudCleanupCard()
+
+        if (photoActions != null) {
+            FreeUpSpaceCard(photoActions)
+        }
 
         state.message?.let { message ->
             Card(Modifier.fillMaxWidth()) {
@@ -976,6 +982,85 @@ private fun CloudCleanupCard() {
                 Text(step, style = MaterialTheme.typography.bodyMedium)
             }
         }
+    }
+}
+
+/**
+ * Settings action to trash every on-device original that already has a
+ * confirmed copy on at least one cloud source — the common "I backed
+ * everything up, now free up my phone's storage" request. Soft-deletes via
+ * [PhotoActionsController.requestDeleteCloudBackedLocalCopies], so the same
+ * Trash window and undo path apply as any other delete.
+ */
+@Composable
+private fun FreeUpSpaceCard(photoActions: PhotoActionsController) {
+    val state by photoActions.state.collectAsState()
+    var count by remember { mutableStateOf(0) }
+    var showConfirm by remember { mutableStateOf(false) }
+
+    LaunchedEffect(state.running) {
+        // Recount once a run finishes (or on first show) so the button's
+        // count and enabled state reflect what is left to remove.
+        if (!state.running) count = photoActions.cloudBackedLocalItems().size
+    }
+
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Free up space on this device", style = MaterialTheme.typography.titleMedium)
+            Text(
+                "Moves every on-device photo already backed up to a connected " +
+                    "cloud or NAS into Trash. Cloud/NAS copies are untouched; " +
+                    "each one can be restored from Settings > Trash for 24 hours.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                if (count == 0) {
+                    "Nothing to remove right now."
+                } else {
+                    "$count photo${if (count == 1) "" else "s"} already backed up elsewhere."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Button(
+                onClick = { showConfirm = true },
+                enabled = count > 0 && !state.running,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("Remove backed-up photos from this device")
+            }
+            if (state.running) {
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+            }
+        }
+    }
+
+    if (showConfirm) {
+        AlertDialog(
+            onDismissRequest = { showConfirm = false },
+            title = { Text("Remove $count backed-up photo${if (count == 1) "" else "s"}?") },
+            text = {
+                Text(
+                    "These move to Trash, not gone for good — restore them from " +
+                        "Settings > Trash within 24 hours if needed. Cloud and NAS " +
+                        "copies are never touched.",
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showConfirm = false
+                        photoActions.requestDeleteCloudBackedLocalCopies()
+                    },
+                ) {
+                    Text("Remove")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showConfirm = false }) { Text("Cancel") }
+            },
+        )
     }
 }
 

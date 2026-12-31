@@ -64,6 +64,19 @@ class MediaRepository(private val db: PhotoHubDatabase) {
     fun cloudBackedHashes(): Set<String> =
         db.mediaItemQueries.selectCloudBackedHashes().executeAsList().filterNotNull().toSet()
 
+    /**
+     * LOCAL items whose content hash already has a copy on at least one cloud
+     * source. Backs the Settings "free up space" action: once a photo is
+     * confirmed backed up elsewhere, the on-device original is safe to trash.
+     * Already-trashed rows are excluded so a repeat run does not re-offer them.
+     */
+    fun localCloudBackedItems(): List<DbMediaItem> {
+        val hashes = cloudBackedHashes()
+        if (hashes.isEmpty()) return emptyList()
+        return db.mediaItemQueries.selectBySource(LocalSourceConfig.SOURCE_ID).executeAsList()
+            .filter { it.trashedAt == null && it.contentHash != null && it.contentHash in hashes }
+    }
+
     fun itemById(id: String): DbMediaItem? =
         db.mediaItemQueries.selectById(id).executeAsOneOrNull()
 
