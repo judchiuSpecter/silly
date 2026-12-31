@@ -88,7 +88,20 @@ val sharedModule = module {
     }
     single { PhotoActionsController(get(), get()) }
     single { PhotoEditController(get(), get()) }
-    single { AccountsController(get(), get(), get(), get(), get(), get()) }
+    single {
+        val settings = get<SettingsStore>()
+        AccountsController(
+            repository = get(),
+            drives = get(),
+            megas = get(),
+            nas = get(),
+            oauthConfig = get(),
+            uploads = get(),
+            scheduler = get(),
+            maxUploadsPerHour = { settings.settings.value.maxUploadsPerHour },
+            applyMaxUploadsPerHour = { cap -> settings.setMaxUploadsPerHour(cap) },
+        )
+    }
     single { ArchiveController(get(), get(), get(), get(), get()) }
     single { CameraUploadScanner(get(), get(), get()) }
 

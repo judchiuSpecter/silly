@@ -47,6 +47,8 @@ import dev.photohub.shared.data.AccountsController.SourceAccount
 import dev.photohub.shared.data.ArchiveController
 import dev.photohub.shared.data.ThemeMode
 import dev.photohub.shared.model.SourceType
+import dev.photohub.shared.platform.rememberExportFileLauncher
+import dev.photohub.shared.platform.rememberImportFileLauncher
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.time.Clock
@@ -81,6 +83,22 @@ fun AccountsScreen(
     var showMegaDialogForNew by remember { mutableStateOf(false) }
     var showNasDialog by remember { mutableStateOf(false) }
     var nasTargetId by remember { mutableStateOf<String?>(null) }
+
+    val launchExport = rememberExportFileLauncher(
+        suggestedName = AccountsController.EXPORT_FILE_NAME,
+        content = controller::exportText,
+        onResult = { result ->
+            result.exceptionOrNull()?.let { controller.reportExportFailure(it) }
+        },
+    )
+    val launchImport = rememberImportFileLauncher(
+        onResult = { result ->
+            result.fold(
+                onSuccess = { text -> scope.launch { controller.importSources(text) } },
+                onFailure = { controller.reportExportFailure(it) },
+            )
+        },
+    )
 
     // Storage is the source of truth, and it can change while this screen is
     // backgrounded (a link completing, tokens being cleared), so re-read on show.
@@ -157,6 +175,18 @@ fun AccountsScreen(
             Text("+ Add source")
         }
 
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            OutlinedButton(onClick = launchExport, modifier = Modifier.weight(1f)) {
+                Text("Export sources")
+            }
+            OutlinedButton(onClick = launchImport, modifier = Modifier.weight(1f)) {
+                Text("Import sources")
+            }
+        }
+
         if (archiveController != null) {
             ArchiveCard(
                 controller = archiveController,
@@ -177,6 +207,17 @@ fun AccountsScreen(
                 Text(
                     message,
                     style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.padding(12.dp),
+                )
+            }
+        }
+
+        state.importError?.let { error ->
+            Card(Modifier.fillMaxWidth()) {
+                Text(
+                    error,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.error,
                     modifier = Modifier.padding(12.dp),
                 )
             }
@@ -252,6 +293,29 @@ fun AccountsScreen(
         )
     }
 
+    if (state.restoreOfferAvailable) {
+        AlertDialog(
+            onDismissRequest = controller::dismissRestoreOffer,
+            title = { Text("Restore previous sources?") },
+            text = {
+                Text(
+                    "A backup of your sources from before was found on this device. " +
+                        "Restore it to bring back your settings — you will need to sign " +
+                        "in again to each cloud or NAS source.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { scope.launch { controller.restoreFromAutoBackup() } }) {
+                    Text("Restore")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = controller::dismissRestoreOffer) {
+                    Text("Not now")
+                }
+            },
+        )
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)

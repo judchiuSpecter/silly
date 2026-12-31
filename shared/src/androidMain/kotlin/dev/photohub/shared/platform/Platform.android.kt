@@ -225,6 +225,15 @@ actual val cacheDir: Path by lazy {
     AndroidPlatform.appContext.cacheDir.resolve("photohub").apply { mkdirs() }.toOkioPath()
 }
 
+actual val externalFilesDir: Path by lazy {
+    // getExternalFilesDir(null) can return null when external storage is
+    // unmounted (rare, but possible); the private files dir is still
+    // app-specific storage and a reasonable fallback for the same purpose.
+    val dir = AndroidPlatform.appContext.getExternalFilesDir(null)
+        ?: AndroidPlatform.appContext.filesDir
+    dir.apply { mkdirs() }.toOkioPath()
+}
+
 actual fun createLocalSource(config: SourceConfig): MediaSource? =
     MediaStoreSource(config)
 
