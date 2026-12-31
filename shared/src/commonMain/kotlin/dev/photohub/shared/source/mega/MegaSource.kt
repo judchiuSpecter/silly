@@ -421,9 +421,15 @@ class MegaSource(
      * remainder — files that were renamed, or never followed a recognized
      * camera/WhatsApp/Facebook naming convention — which have no date to
      * recover without reading the bytes. Meant to be run once, by hand (or
-     * from a script), after the free fix has already done what it can; the
-     * manifest write happens once at the end, not per item, so an interrupted
-     * run loses only the EXIF reads already done, never the downloads.
+     * from a script), after the free fix has already done what it can.
+     *
+     * The manifest is flushed to MEGA every [FLUSH_EVERY] newly-dated items
+     * (and once more at the end), rather than only after the whole library
+     * is scanned: a run over thousands of remaining items, each requiring a
+     * full download, can take hours and may need to be restarted (flaky
+     * network, app restart) long before it finishes. Without periodic
+     * flushing, every one of those downloads would be thrown away on
+     * restart instead of just the ones already in flight.
      */
     suspend fun backfillDatesFromExif(
         limit: Int = Int.MAX_VALUE,
@@ -451,12 +457,24 @@ class MegaSource(
         for (root in roots) walk(root)
 
         val baseline = loadDateManifest(manifestNode)
-        val newEntries = mutableMapOf<String, Long>()
+        val pendingFlush = mutableMapOf<String, Long>()
+        var totalUpdated = 0
         var stillUnknown = 0
         var failed = 0
         var scanned = 0
         val dir = cacheDir / "mega-date-backfill"
         fileSystem.createDirectories(dir)
+
+        suspend fun flush() {
+            if (pendingFlush.isEmpty()) return
+            // Re-read right before writing rather than reusing baseline: a
+            // long run must not stomp an edit/upload that recorded its own
+            // manifest entry while this was still downloading.
+            val (folder, existing, current) = readDateManifestForWrite()
+            writeDateManifest(folder, existing, current + pendingFlush)
+            totalUpdated += pendingFlush.size
+            pendingFlush.clear()
+        }
 
         try {
             for (node in candidates) {
@@ -474,7 +492,7 @@ class MegaSource(
                         ?.originalDate
                         ?.let { parseExifDateTime(it) }
                     if (epochMs != null) {
-                        newEntries[node.name] = epochMs
+                        pendingFlush[node.name] = epochMs
                     } else {
                         stillUnknown++
                     }
@@ -483,19 +501,14 @@ class MegaSource(
                 } finally {
                     runCatching { fileSystem.delete(temp) }
                 }
+                if (pendingFlush.size >= FLUSH_EVERY) flush()
                 onProgress(scanned)
             }
         } finally {
-            // Re-read right before writing rather than reusing baseline: a
-            // long backfill run must not stomp an edit/upload that recorded
-            // its own manifest entry while this was still downloading.
-            if (newEntries.isNotEmpty()) {
-                val (folder, existing, current) = readDateManifestForWrite()
-                writeDateManifest(folder, existing, current + newEntries)
-            }
+            flush()
         }
 
-        DateBackfillStats(updated = newEntries.size, stillUnknown = stillUnknown, failed = failed, scanned = scanned)
+        DateBackfillStats(updated = totalUpdated, stillUnknown = stillUnknown, failed = failed, scanned = scanned)
     }
 
     /**
@@ -538,5 +551,8 @@ class MegaSource(
 
         /** Above this, a video thumbnail would cost more bandwidth than it's worth. */
         const val MAX_VIDEO_THUMB_BYTES = 50L * 1024 * 1024
+
+        /** How many newly-dated items to batch before writing the manifest back to MEGA. */
+        const val FLUSH_EVERY = 25
     }
 }
