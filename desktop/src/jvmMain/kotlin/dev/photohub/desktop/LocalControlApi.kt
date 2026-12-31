@@ -38,6 +38,7 @@ class LocalControlApi(
         http.createContext("/actions/delete") { ex -> handle(ex) { deleteItems(ex) } }
         http.createContext("/actions/purge") { ex -> handle(ex) { purgeExpired(ex) } }
         http.createContext("/actions/backfill-thumbnails") { ex -> handle(ex) { backfillThumbnails(ex) } }
+        http.createContext("/actions/backfill-mega-dates") { ex -> handle(ex) { backfillMegaDates(ex) } }
         http.createContext("/actions/test-attach-mega-thumbnail") { ex -> handle(ex) { testAttachMegaThumbnail(ex) } }
         http.createContext("/actions/test-fetch-mega-thumbnail") { ex -> handle(ex) { testFetchMegaThumbnail(ex) } }
         http.executor = Executors.newFixedThreadPool(4) { r ->
@@ -224,6 +225,30 @@ class LocalControlApi(
             "ok" to "true",
             "generated" to stats.generated.toString(),
             "reused" to stats.reused.toString(),
+            "failed" to stats.failed.toString(),
+        )
+    }
+
+    /**
+     * One-off, opt-in catch-up for a MEGA source's remaining undated items:
+     * downloads each one whose filename/manifest gave no date and reads real
+     * EXIF instead. Unlike [backfillThumbnails] this costs a full download
+     * per remaining item, so it is meant to be run by hand (or from a script)
+     * rather than on any schedule. `limit` bounds how many items are scanned
+     * in one call, so a very large backlog can be worked through in batches.
+     */
+    private fun backfillMegaDates(ex: HttpExchange): String {
+        require(ex.requestMethod.equals("POST", ignoreCase = true)) { "POST required" }
+        val body = ex.requestBody.readBytes().toString(StandardCharsets.UTF_8)
+        val req = parseJsonMap(body)
+        val sourceId = req["sourceId"]?.asString() ?: error("sourceId required")
+        val limit = req["limit"]?.asInt() ?: Int.MAX_VALUE
+        val stats = runBlocking { timeline.backfillMegaDatesFromExif(sourceId, limit) }
+        return obj(
+            "ok" to "true",
+            "scanned" to stats.scanned.toString(),
+            "updated" to stats.updated.toString(),
+            "stillUnknown" to stats.stillUnknown.toString(),
             "failed" to stats.failed.toString(),
         )
     }
