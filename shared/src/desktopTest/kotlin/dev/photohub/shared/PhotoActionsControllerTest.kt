@@ -15,6 +15,7 @@ import dev.photohub.shared.data.UploadTarget
 import dev.photohub.shared.db.MediaItem
 import dev.photohub.shared.db.PhotoHubDatabase
 import dev.photohub.shared.db.upsert
+import dev.photohub.shared.model.LocalSourceConfig
 import dev.photohub.shared.model.RemoteMedia
 import dev.photohub.shared.model.SourceConfig
 import dev.photohub.shared.model.SourceType
@@ -351,6 +352,53 @@ class PhotoActionsControllerTest {
         assertTrue(source.deletedIds.isEmpty())
         assertTrue(target.deletedIds.isEmpty())
         assertNotNull(h.repository.itemById("dst:1"))
+    }
+
+    @Test
+    fun deleteCloudBackedLocalCopiesOnlyTrashesLocalRowsWithAMatchingCloudHash() = runTest {
+        val source = FakeSource(config("src"))
+        val h = harness(source, FakeSource(config("dst")))
+        h.repository.ensureLocalSource()
+        fun add(id: String, sourceId: String, hash: String?) {
+            h.db.mediaItemQueries.upsert(
+                id = id, sourceId = sourceId, remoteId = id,
+                displayName = "$id.jpg", mimeType = "image/jpeg", isVideo = 0,
+                sizeBytes = 100, width = null, height = null, dateTaken = 1000,
+                contentHash = hash, thumbCachePath = null, originalCachePath = null,
+                syncState = "INDEXED", remoteThumbUrl = null, indexedAt = 0,
+            )
+        }
+        add("${LocalSourceConfig.SOURCE_ID}:backed", LocalSourceConfig.SOURCE_ID, "hash-a")
+        add("src:backed", "src", "hash-a")
+        add("${LocalSourceConfig.SOURCE_ID}:not-backed", LocalSourceConfig.SOURCE_ID, "hash-b")
+
+        val count = h.controller.cloudBackedLocalItems()
+        assertEquals(listOf("${LocalSourceConfig.SOURCE_ID}:backed"), count.map { it.id })
+
+        val outcome = h.controller.deleteCloudBackedLocalCopies().getOrThrow()
+
+        assertEquals(1, outcome.succeeded)
+        assertNotNull(
+            h.repository.itemById("${LocalSourceConfig.SOURCE_ID}:backed")?.trashedAt,
+            "the cloud-backed local copy is soft-deleted, same as any other delete",
+        )
+        assertNull(
+            h.repository.itemById("${LocalSourceConfig.SOURCE_ID}:not-backed")?.trashedAt,
+            "a local photo with no cloud copy is left alone",
+        )
+        assertTrue(source.deletedIds.isEmpty(), "the cloud copy itself is never touched")
+    }
+
+    @Test
+    fun deleteCloudBackedLocalCopiesIsANoOpWhenNothingQualifies() = runTest {
+        val source = FakeSource(config("src"))
+        val h = harness(source, FakeSource(config("dst")))
+        h.repository.ensureLocalSource()
+
+        val outcome = h.controller.deleteCloudBackedLocalCopies().getOrThrow()
+
+        assertEquals(0, outcome.succeeded)
+        assertEquals(0, outcome.failed)
     }
 
     @Test

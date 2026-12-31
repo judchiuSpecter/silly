@@ -184,4 +184,70 @@ class MediaRepositoryTest {
         assertTrue(sharedThumb.isFile, "cached thumbnails survive so a re-add can reuse them")
         assertTrue(onlyOriginal.isFile, "cached originals are kept too; only the index is removed")
     }
+
+    @Test
+    fun localCloudBackedItemsOnlyIncludesLocalRowsWithAMatchingCloudHash() {
+        val db = newDb()
+        db.sourceQueries.upsert(
+            id = "local", type = "LOCAL", displayName = "This device",
+            enabled = 1, isUploadTarget = 0, configJson = "{}",
+            lastSyncedAt = null, sortOrder = 0, lastSyncError = null,
+        )
+        db.sourceQueries.upsert(
+            id = "drive", type = "GOOGLE_DRIVE", displayName = "Drive",
+            enabled = 1, isUploadTarget = 1, configJson = "{}",
+            lastSyncedAt = null, sortOrder = 1, lastSyncError = null,
+        )
+        fun add(id: String, sourceId: String, hash: String?, name: String = "$id.jpg") {
+            db.mediaItemQueries.upsert(
+                id = id, sourceId = sourceId, remoteId = id,
+                displayName = name, mimeType = "image/jpeg", isVideo = 0,
+                sizeBytes = 100, width = null, height = null, dateTaken = 1000,
+                contentHash = hash, thumbCachePath = null, originalCachePath = null,
+                syncState = "INDEXED", remoteThumbUrl = null, indexedAt = 0,
+            )
+        }
+        add("local:backed", "local", "hash-a")
+        add("drive:backed", "drive", "hash-a")
+        add("local:not-backed", "local", "hash-b")
+        add("local:no-hash", "local", null)
+
+        val repo = MediaRepository(db)
+        val backed = repo.localCloudBackedItems()
+
+        assertEquals(listOf("local:backed"), backed.map { it.id })
+    }
+
+    @Test
+    fun localCloudBackedItemsExcludesAlreadyTrashedRows() {
+        val db = newDb()
+        db.sourceQueries.upsert(
+            id = "local", type = "LOCAL", displayName = "This device",
+            enabled = 1, isUploadTarget = 0, configJson = "{}",
+            lastSyncedAt = null, sortOrder = 0, lastSyncError = null,
+        )
+        db.sourceQueries.upsert(
+            id = "mega", type = "MEGA", displayName = "MEGA",
+            enabled = 1, isUploadTarget = 1, configJson = "{}",
+            lastSyncedAt = null, sortOrder = 1, lastSyncError = null,
+        )
+        db.mediaItemQueries.upsert(
+            id = "local:1", sourceId = "local", remoteId = "1",
+            displayName = "a.jpg", mimeType = "image/jpeg", isVideo = 0,
+            sizeBytes = 100, width = null, height = null, dateTaken = 1000,
+            contentHash = "hash-a", thumbCachePath = null, originalCachePath = null,
+            syncState = "INDEXED", remoteThumbUrl = null, indexedAt = 0,
+        )
+        db.mediaItemQueries.upsert(
+            id = "mega:1", sourceId = "mega", remoteId = "1",
+            displayName = "a.jpg", mimeType = "image/jpeg", isVideo = 0,
+            sizeBytes = 100, width = null, height = null, dateTaken = 1000,
+            contentHash = "hash-a", thumbCachePath = null, originalCachePath = null,
+            syncState = "INDEXED", remoteThumbUrl = null, indexedAt = 0,
+        )
+        val repo = MediaRepository(db)
+        repo.markTrashed(listOf("local:1"), nowEpochMs = 5000)
+
+        assertEquals(0, repo.localCloudBackedItems().size)
+    }
 }

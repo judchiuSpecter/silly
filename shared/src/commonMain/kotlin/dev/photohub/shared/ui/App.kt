@@ -398,6 +398,7 @@ fun App(
                             AccountsScreen(
                                 controller = it,
                                 archiveController = archiveController,
+                                photoActions = photoActions,
                                 themeMode = prefs.themeMode,
                                 onThemeModeChange = settings::setThemeMode,
                                 confirmDelete = prefs.confirmDelete,

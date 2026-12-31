@@ -67,6 +67,108 @@ internal fun parseExifDateTime(
 private val whatsAppFileNamePattern = Regex("""^(?:IMG|VID)-(\d{4})(\d{2})(\d{2})-WA\d+""")
 
 /**
+ * `YYYYMMDD_HHMMSS` or `YYYYMMDD-HHMMSS`, optionally prefixed by a camera/gallery
+ * app's own tag (`IMG_`, `VID_`, `PANO_`, `MVIMG_`, `Screenshot_`) and optionally
+ * followed by burst-sequence digits or a disambiguating suffix (`IMG_...708.jpg`,
+ * `..._1.mp4`). This is the single most common filename shape for a library that
+ * was never uploaded through Silly itself — it covers the large majority of a
+ * MEGA account's files once WhatsApp's dash form has already been tried.
+ */
+private val cameraFileNamePattern =
+    Regex("""^(?:IMG|VID|PANO|MVIMG|Screenshot)?[_-]?(\d{4})(\d{2})(\d{2})[_-](\d{2})(\d{2})(\d{2})""")
+
+/**
+ * `YYYY-MM-DD HH.MM.SS` (a common export-tool naming) and `WhatsApp Image/Video
+ * YYYY-MM-DD at HH.MM.SS` (WhatsApp's own "Save to..." filename on newer
+ * versions, dotted rather than the older dashed `IMG-YYYYMMDD-WA####` form).
+ * Not anchored to the start: the date sits after a label in the WhatsApp case.
+ */
+private val dottedDateTimePattern =
+    Regex("""(\d{4})-(\d{2})-(\d{2})[ _](?:at )?(\d{2})\.(\d{2})\.(\d{2})""")
+
+/**
+ * `FB_IMG_<13-digit epoch ms>.*`, the filename the Facebook app gives an image
+ * saved to the device. The number is a save time rather than a true capture
+ * time, but — like the WhatsApp filename date — it is still far closer to the
+ * truth than a bulk-upload timestamp years later, and it is all this shape
+ * of filename carries.
+ */
+private val facebookFileNamePattern = Regex("""^FB_IMG_(\d{13})""")
+
+/**
+ * Tries every filename convention this file recognizes, in order from most to
+ * least specific, and returns the first capture date found. Used by sources
+ * (MEGA) that have no EXIF of their own and whose node/upload timestamp is not
+ * the capture date for anything that was not uploaded through Silly itself.
+ */
+internal fun parseFileNameCaptureDate(
+    name: String,
+    zone: TimeZone = TimeZone.currentSystemDefault(),
+): Long? = parseWhatsAppFileName(name, zone)
+    ?: parseCameraFileName(name, zone)
+    ?: parseDottedDateTimeFileName(name, zone)
+    ?: parseFacebookFileName(name)
+
+/** See [cameraFileNamePattern]. */
+internal fun parseCameraFileName(
+    name: String,
+    zone: TimeZone = TimeZone.currentSystemDefault(),
+): Long? {
+    val match = cameraFileNamePattern.find(name) ?: return null
+    val (yearText, monthText, dayText, hourText, minuteText, secondText) = match.destructured
+    return buildDateTimeEpochMs(yearText, monthText, dayText, hourText, minuteText, secondText, zone)
+}
+
+/** See [dottedDateTimePattern]. */
+internal fun parseDottedDateTimeFileName(
+    name: String,
+    zone: TimeZone = TimeZone.currentSystemDefault(),
+): Long? {
+    val match = dottedDateTimePattern.find(name) ?: return null
+    val (yearText, monthText, dayText, hourText, minuteText, secondText) = match.destructured
+    return buildDateTimeEpochMs(yearText, monthText, dayText, hourText, minuteText, secondText, zone)
+}
+
+/** See [facebookFileNamePattern]. */
+internal fun parseFacebookFileName(name: String): Long? {
+    val match = facebookFileNamePattern.find(name) ?: return null
+    val epochMs = match.groupValues[1].toLongOrNull() ?: return null
+    // A plausibility floor, same idea as MegaUploadTarget's MIN_PLAUSIBLE_EPOCH_MS:
+    // guards against a 13-digit number that happens to match but is not really
+    // a 2001+ millisecond timestamp.
+    return epochMs.takeIf { it >= MIN_PLAUSIBLE_FILENAME_EPOCH_MS }
+}
+
+private const val MIN_PLAUSIBLE_FILENAME_EPOCH_MS = 978_307_200_000L // 2001-01-01
+
+private fun buildDateTimeEpochMs(
+    yearText: String,
+    monthText: String,
+    dayText: String,
+    hourText: String,
+    minuteText: String,
+    secondText: String,
+    zone: TimeZone,
+): Long? {
+    val year = yearText.toIntOrNull() ?: return null
+    val month = monthText.toIntOrNull() ?: return null
+    val day = dayText.toIntOrNull() ?: return null
+    val hour = hourText.toIntOrNull() ?: return null
+    val minute = minuteText.toIntOrNull() ?: return null
+    val second = secondText.toIntOrNull() ?: return null
+
+    if (year < 1995 || year > 2100) return null
+    if (month !in 1..12 || day !in 1..31) return null
+    if (hour !in 0..23 || minute !in 0..59 || second !in 0..59) return null
+
+    return runCatching {
+        LocalDateTime(year, month, day, hour, minute, second)
+            .toInstant(zone)
+            .toEpochMilliseconds()
+    }.getOrNull()
+}
+
+/**
  * Recovers the capture date from a WhatsApp-style filename.
  *
  * WhatsApp strips EXIF (and `imageMediaMetadata.time`/`videoMediaMetadata`

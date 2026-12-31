@@ -231,6 +231,28 @@ class TimelineController(
     }
 
     /**
+     * Opt-in, one-off: for a MEGA source, downloads the original of every item
+     * whose capture date could not be recovered for free (no recognizable
+     * filename pattern, no existing `photohub-dates.json` entry) and reads its
+     * real EXIF date instead. Not part of [refresh] or [syncOne] — it costs a
+     * full download per remaining item, unlike the filename recovery in
+     * [MegaSource.list], which is free and already runs on every sync.
+     *
+     * After this completes, re-run [retrySource] (or wait for the next
+     * [refresh]) so the newly written manifest entries reach the timeline.
+     */
+    suspend fun backfillMegaDatesFromExif(
+        sourceId: String,
+        limit: Int = Int.MAX_VALUE,
+        onProgress: (scanned: Int) -> Unit = {},
+    ): MegaSource.DateBackfillStats = withContext(Dispatchers.IO) {
+        val config = repository.sourceById(sourceId) ?: error("Unknown source: $sourceId")
+        require(config.type == SourceType.MEGA) { "${config.type} has no EXIF date backfill" }
+        val source = sources.create(config) as? MegaSource ?: error("Could not connect to ${config.displayName}")
+        source.backfillDatesFromExif(limit, onProgress).getOrThrow()
+    }
+
+    /**
      * Re-attempts exactly one source, bypassing the "already failed" skip in
      * [refresh]. This is what the Sources screen's retry action calls: it
      * clears the alert on success, or replaces it with whatever went wrong

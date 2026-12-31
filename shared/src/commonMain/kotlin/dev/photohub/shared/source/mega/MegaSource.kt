@@ -9,12 +9,14 @@ import dev.photohub.shared.model.SourceConfig
 import dev.photohub.shared.platform.cacheDir
 import dev.photohub.shared.platform.fileSize
 import dev.photohub.shared.platform.fileSystem
+import dev.photohub.shared.platform.readPhotoMetadata
 import dev.photohub.shared.platform.renderThumbnail
 import dev.photohub.shared.platform.sha256OfFile
 import dev.photohub.shared.source.MediaPage
 import dev.photohub.shared.source.MediaSource
 import dev.photohub.shared.source.MediaTypes
-import dev.photohub.shared.source.drive.parseWhatsAppFileName
+import dev.photohub.shared.source.drive.parseExifDateTime
+import dev.photohub.shared.source.drive.parseFileNameCaptureDate
 import kotlinx.io.buffered
 import kotlinx.io.files.Path as KxPath
 import kotlinx.io.files.SystemFileSystem
@@ -81,10 +83,12 @@ class MegaSource(
                     isVideo = MediaTypes.isVideoMime(mime),
                     sizeBytes = node.size,
                     // MEGA's SDK exposes no EXIF, so node.timestamp (upload
-                    // time) is all there is — except for WhatsApp media,
-                    // which encodes its real capture date in the filename.
-                    // See the matching comment in GoogleDriveSource.
-                    dateTakenEpochMs = parseWhatsAppFileName(node.name)
+                    // time) is all there is — except when the filename itself
+                    // encodes the real capture date (WhatsApp, most phone
+                    // camera/gallery apps, Facebook saves, export tools). See
+                    // DriveDates.parseFileNameCaptureDate and the matching
+                    // comment in GoogleDriveSource.
+                    dateTakenEpochMs = parseFileNameCaptureDate(node.name)
                         ?: node.timestamp.toEpochMilliseconds(),
                     // MEGA has no thumbnail URL; ThumbnailStore downloads and
                     // renders one into the cache before the grid needs it.
@@ -348,6 +352,22 @@ class MegaSource(
         displayName: String,
         dateTakenEpochMs: Long,
     ) {
+        val (folder, existing, current) = readDateManifestForWrite()
+        val merged = current +
+            (displayName to dateTakenEpochMs) +
+            ("id:$newHash" to dateTakenEpochMs)
+        if (merged == current) return
+        writeDateManifest(folder, existing, merged)
+    }
+
+    /**
+     * Reads the manifest the way a writer needs it: the destination folder
+     * (created if missing), the existing manifest node (if any, so it can be
+     * replaced), and its parsed contents. Shared by [updateDateManifestForEdit]
+     * and [backfillDatesFromExif] so both merge against the same live state
+     * rather than duplicating the folder/download dance.
+     */
+    private suspend fun readDateManifestForWrite(): Triple<Node, Node?, Map<String, Long>> {
         val root = account.mega.getFileSystem().root ?: error("MEGA root is unavailable")
         val folder = account.mega.getChildren(root)
             .firstOrNull { it.isFolder && it.name == MEGA_DATE_MANIFEST_FOLDER }
@@ -357,7 +377,7 @@ class MegaSource(
         val dir = cacheDir / "mega-dates"
         fileSystem.createDirectories(dir)
         val current = existing?.let { node ->
-            val tmp = dir / "$newHash-read.json"
+            val tmp = dir / "${node.hash}-read.json"
             try {
                 downloadNode(node, tmp) {}
                 parseMegaDateManifest(fileSystem.read(tmp) { readUtf8() })
@@ -365,15 +385,17 @@ class MegaSource(
                 runCatching { fileSystem.delete(tmp) }
             }
         } ?: emptyMap()
-        val merged = current +
-            (displayName to dateTakenEpochMs) +
-            ("id:$newHash" to dateTakenEpochMs)
-        if (merged == current) return
+        return Triple(folder, existing, current)
+    }
 
+    /** Replaces [existing] (if any) with [manifest] serialized back to MEGA. */
+    private suspend fun writeDateManifest(folder: Node, existing: Node?, manifest: Map<String, Long>) {
         existing?.let { account.mega.delete(it, destroy = true) }
-        val tmp = dir / "$newHash-$MEGA_DATE_MANIFEST_NAME"
+        val dir = cacheDir / "mega-dates"
+        fileSystem.createDirectories(dir)
+        val tmp = dir / "${existing?.hash ?: "new"}-$MEGA_DATE_MANIFEST_NAME"
         try {
-            fileSystem.write(tmp) { writeUtf8(serializeMegaDateManifest(merged)) }
+            fileSystem.write(tmp) { writeUtf8(serializeMegaDateManifest(manifest)) }
             val source = SystemFileSystem.source(KxPath(tmp.toString())).buffered()
             account.mega.uploadFile(
                 destNode = folder,
@@ -385,6 +407,108 @@ class MegaSource(
         } finally {
             runCatching { fileSystem.delete(tmp) }
         }
+    }
+
+    /**
+     * Opt-in, not part of the normal sync path: downloads the original for
+     * every item whose date [list] could not recover for free (no filename
+     * pattern, no existing manifest entry), reads its real EXIF capture date,
+     * and merges whatever is found into `photohub-dates.json` so the fix
+     * survives without re-running this on every sync.
+     *
+     * This is the expensive half of the MEGA date fix. [list]'s filename
+     * recovery costs nothing and should always run first; this exists for the
+     * remainder — files that were renamed, or never followed a recognized
+     * camera/WhatsApp/Facebook naming convention — which have no date to
+     * recover without reading the bytes. Meant to be run once, by hand (or
+     * from a script), after the free fix has already done what it can.
+     *
+     * The manifest is flushed to MEGA every [FLUSH_EVERY] newly-dated items
+     * (and once more at the end), rather than only after the whole library
+     * is scanned: a run over thousands of remaining items, each requiring a
+     * full download, can take hours and may need to be restarted (flaky
+     * network, app restart) long before it finishes. Without periodic
+     * flushing, every one of those downloads would be thrown away on
+     * restart instead of just the ones already in flight.
+     */
+    suspend fun backfillDatesFromExif(
+        limit: Int = Int.MAX_VALUE,
+        onProgress: (scanned: Int) -> Unit = {},
+    ): Result<DateBackfillStats> = runCatching {
+        val fs = account.mega.getFileSystem()
+        val excluded = setOfNotNull(fs.trash?.hash, fs.inbox?.hash)
+        val seen = HashSet<String>()
+        val candidates = mutableListOf<Node>()
+        var manifestNode: Node? = null
+
+        suspend fun walk(node: Node) {
+            if (!seen.add(node.hash) || node.hash in excluded) return
+            if (node.isFile) {
+                if (node.name == MEGA_DATE_MANIFEST_NAME && manifestNode == null) {
+                    manifestNode = node
+                    return
+                }
+                if (MediaTypes.mimeTypeOf(node.name) != null) candidates += node
+            } else {
+                for (child in account.mega.getChildren(node)) walk(child)
+            }
+        }
+        val roots = listOfNotNull(fs.root) + fs.sroots
+        for (root in roots) walk(root)
+
+        val baseline = loadDateManifest(manifestNode)
+        val pendingFlush = mutableMapOf<String, Long>()
+        var totalUpdated = 0
+        var stillUnknown = 0
+        var failed = 0
+        var scanned = 0
+        val dir = cacheDir / "mega-date-backfill"
+        fileSystem.createDirectories(dir)
+
+        suspend fun flush() {
+            if (pendingFlush.isEmpty()) return
+            // Re-read right before writing rather than reusing baseline: a
+            // long run must not stomp an edit/upload that recorded its own
+            // manifest entry while this was still downloading.
+            val (folder, existing, current) = readDateManifestForWrite()
+            writeDateManifest(folder, existing, current + pendingFlush)
+            totalUpdated += pendingFlush.size
+            pendingFlush.clear()
+        }
+
+        try {
+            for (node in candidates) {
+                if (scanned >= limit) break
+                // Nothing to gain from a download if the filename or manifest
+                // already resolves this one — see list()'s recovery chain.
+                if (baseline.containsKey(node.name) || parseFileNameCaptureDate(node.name) != null) continue
+
+                scanned++
+                val temp = dir / "${node.hash}.original"
+                try {
+                    downloadNode(node, temp) {}
+                    val mime = MediaTypes.mimeTypeOf(node.name) ?: ""
+                    val epochMs = readPhotoMetadata(temp.toString(), mime)
+                        ?.originalDate
+                        ?.let { parseExifDateTime(it) }
+                    if (epochMs != null) {
+                        pendingFlush[node.name] = epochMs
+                    } else {
+                        stillUnknown++
+                    }
+                } catch (t: Throwable) {
+                    failed++
+                } finally {
+                    runCatching { fileSystem.delete(temp) }
+                }
+                if (pendingFlush.size >= FLUSH_EVERY) flush()
+                onProgress(scanned)
+            }
+        } finally {
+            flush()
+        }
+
+        DateBackfillStats(updated = totalUpdated, stillUnknown = stillUnknown, failed = failed, scanned = scanned)
     }
 
     /**
@@ -418,11 +542,17 @@ class MegaSource(
         }
     }
 
+    /** Result of [backfillDatesFromExif]: how many items the download+EXIF pass could and couldn't date. */
+    data class DateBackfillStats(val updated: Int, val stillUnknown: Int, val failed: Int, val scanned: Int)
+
     private companion object {
         /** Matches ThumbnailStore's cache resolution; no point rendering larger. */
         const val THUMB_EDGE = 480
 
         /** Above this, a video thumbnail would cost more bandwidth than it's worth. */
         const val MAX_VIDEO_THUMB_BYTES = 50L * 1024 * 1024
+
+        /** How many newly-dated items to batch before writing the manifest back to MEGA. */
+        const val FLUSH_EVERY = 25
     }
 }
