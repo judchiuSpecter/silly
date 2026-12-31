@@ -134,9 +134,21 @@ build — IDE red squiggles before the first build are expected.
 
 ## Connecting Google Drive
 
-The Google OAuth **client ID is not compiled in** — it identifies one
-installation to Google, and hardcoding it would mean shipping the author's
-credentials. Supply your own:
+**Android needs no setup.** The APK already bundles an Android OAuth client
+id registered against this app's package name (`dev.photohub.android`) and
+the shared release signing key (see the comment at the top of
+`android/build.gradle.kts`) — tap **Connect** under Google Drive and it goes
+straight to Google's sign-in picker. This only breaks if the APK is signed
+with a *different* key than the one registered for that client (for example
+a fresh auto-generated debug keystore on a machine that has no
+`~/signing/`), in which case Google rejects the sign-in with a
+certificate/fingerprint error; see `android/build.gradle.kts` and the
+troubleshooting table below to fix that, not this section.
+
+**Desktop still needs its own client**, because a Desktop app OAuth client
+carries a `client_secret` and has no signing certificate for Google to check
+— bundling one here would hand out a shared credential to every clone of
+this repo. The client ID **is not compiled in** for desktop; supply your own:
 
 1. In the [Google Cloud console](https://console.cloud.google.com/), create a
    project and enable the **Google Drive API**.
@@ -152,42 +164,13 @@ credentials. Supply your own:
    *Internal* — that needs Workspace.)
 4. Under *Google Auth Platform → Clients*
    ([link](https://console.cloud.google.com/auth/clients)) — formerly *APIs &
-   Services → Credentials* — create **two separate OAuth client IDs**. They are
-   not interchangeable: each client type permits only its own redirect style, so
-   using the wrong one fails with `Error 400: invalid_request` *before* the
-   consent screen even appears.
-
-   | Client type | Used by | Redirect it allows |
-   |---|---|---|
-   | **Desktop app** | desktop build | `http://127.0.0.1:<ephemeral port>` |
-   | **Android** | the APK | `com.googleusercontent.apps.<id>:/oauth2redirect` |
-
-   To tell which one you downloaded, look inside the JSON: a **Desktop app**
-   client has a `client_secret` field, an **Android** client does not. Both use
-   the same `"installed"` wrapper, so the wrapper tells you nothing.
-
-   - **Desktop app** for the desktop build. No extra input needed.
-   - **Android** for the phone build — after creating it, open the client and
-     under **Advanced Settings** enable **"Enable custom URI scheme"**, then
-     save. Google disables this by default and the console warns against it,
-     but without it every sign-in attempt is refused with *"Access blocked …
-     Custom URI scheme is not enabled for your Android client"*. Changes take a
-     few minutes to propagate. Needs package name `dev.photohub.android` plus
-     the debug keystore's SHA-1 fingerprint:
-
-     ```bash
-     keytool -list -v -storepass android -alias androiddebugkey \
-       -keystore ~/.android/debug.keystore
-     ```
-
-     If `XDG_CONFIG_HOME` is set, the Android tools put the keystore in
-     `$XDG_CONFIG_HOME/.android/debug.keystore` instead — look there if the
-     path above does not exist. To read the fingerprint off a built APK
-     directly: `apksigner verify --print-certs android-debug.apk`.
-
-     The debug keystore is generated on first build and is **not** in version
-     control; delete it and the regenerated one has a different SHA-1, which
-     breaks this OAuth client until you update the console. Back it up.
+   Services → Credentials* — create a **Desktop app** OAuth client id. (An
+   **Android** client already exists for this app; you do not need to create
+   one unless you are forking the project under a different package name or
+   signing key — see "Forking / self-hosting the Android client" below.) Its
+   redirect is `http://127.0.0.1:<ephemeral port>`; using an Android client id
+   here instead fails with `Error 400: invalid_request` *before* the consent
+   screen even appears, because an Android client rejects loopback redirects.
 5. Write the **Desktop app** client ID where PhotoHub looks for it. Note the
    flat `clientId` key — this is *not* the file Google gives you to download, so
    copy the id across rather than saving Google's JSON as-is:
@@ -218,21 +201,49 @@ Notes on the choices here:
 - **In Testing mode Google expires refresh tokens after 7 days**, so you will
   re-link weekly until the consent screen is published.
 
-### Sign-in troubleshooting
+### Forking / self-hosting the Android client
 
-Both failures below happen *before* any consent screen appears, so they are
-configuration, not code.
+The bundled Android client id (`Platform.android.kt`'s
+`bundledGoogleClientId`) only works for a build signed with the key its
+fingerprint is registered under — see the signing comment at the top of
+`android/build.gradle.kts`. Forking the project,
+renaming the package, or signing with your own key means Google no longer
+recognizes the build, and Drive sign-in fails with a certificate/fingerprint
+error at the consent screen. To register your own Android client:
+
+1. Under *Google Auth Platform → Clients*, create an **Android** client. It
+   needs the package name (`dev.photohub.android`, or your fork's) and your
+   signing key's SHA-1 fingerprint:
+
+   ```bash
+   keytool -list -v -storepass android -alias androiddebugkey \
+     -keystore ~/.android/debug.keystore
+   ```
+
+   (`$XDG_CONFIG_HOME/.android/debug.keystore` instead, if that env var is
+   set. To read the fingerprint off a built APK directly: `apksigner verify
+   --print-certs android-debug.apk`. The debug keystore regenerates with a
+   new SHA-1 if deleted, which then needs updating in the console too.)
+2. Open the new client and, under **Advanced Settings**, enable **"Enable
+   custom URI scheme"** and save — Google disables this by default, and
+   without it every sign-in attempt fails with *"Access blocked … Custom URI
+   scheme is not enabled for your Android client"*. Changes take a few
+   minutes to propagate.
+3. Replace `bundledGoogleClientId` in `Platform.android.kt` with the new
+   client id, and update the matching scheme in both
+   `AndroidRedirectCapture.redirectUriFor()`'s expectations and the
+   custom-scheme `intent-filter` in `AndroidManifest.xml` — a manifest cannot
+   read runtime configuration, so this one has to be literal and kept in
+   sync by hand.
+
+### Sign-in troubleshooting
 
 | Symptom | Cause | Fix |
 |---|---|---|
 | `Error 400: invalid_request` on desktop, no consent screen | A **Desktop app** client is required; an Android client rejects the `http://127.0.0.1:<port>` loopback redirect | Create a Desktop app client and put *its* id in `google-oauth.json` |
-| **Access blocked** → *"Custom URI scheme is not enabled for your Android client"* | Google disables custom URI schemes on new Android clients by default | Client → **Advanced Settings** → enable **custom URI scheme**, save, wait a few minutes |
-| Consent succeeds, then "could not exchange the code" | Desktop clients must send `client_secret` on token exchange **even with PKCE** | Add `"clientSecret"` to `google-oauth.json` |
+| Consent succeeds, then "could not exchange the code" (desktop) | Desktop clients must send `client_secret` on token exchange **even with PKCE** | Add `"clientSecret"` to `google-oauth.json` |
+| **Access blocked** → certificate/fingerprint error, or *"Custom URI scheme is not enabled for your Android client"* (Android) | The APK is signed with a different key than the one registered for the bundled client — e.g. a machine with no `~/signing/`, so the build fell back to an auto-generated debug keystore | Provision `~/signing/` (see `android/build.gradle.kts`), or register your own client against your key (see "Forking" above) |
 | Browser opens, app waits forever (Android) | Missing redirect `intent-filter`, or the activity is not `singleTop` | Both are in `AndroidManifest.xml`; the scheme must match the Android client id |
-
-The Android redirect scheme is declared literally in `AndroidManifest.xml`
-because a manifest cannot read runtime configuration. Changing the Android OAuth
-client means editing that scheme to match.
 
 ## Connecting MEGA
 

@@ -30,6 +30,16 @@ import java.util.concurrent.TimeUnit
  * Holder for the application [Context]. The Android app sets this in its
  * Application.onCreate before any platform function is used.
  */
+/**
+ * OAuth client already registered with Google for this app's package name
+ * (`dev.photohub.android`) and release signing certificate — see README
+ * "Connecting Google Drive". Must match [AndroidRedirectCapture]'s scheme
+ * and the custom-scheme `intent-filter` in AndroidManifest.xml, all three
+ * of which are derived from or hardcoded to this same client.
+ */
+actual val bundledGoogleClientId: String? =
+    "901152469854-fn0oojtk2som4luru7btk6lkldoej43h.apps.googleusercontent.com"
+
 object AndroidPlatform {
     lateinit var appContext: Context
         private set

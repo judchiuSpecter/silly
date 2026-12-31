@@ -25,6 +25,15 @@ actual val platformName: String =
     "${System.getProperty("os.name")} ${System.getProperty("os.version")}"
 
 /**
+ * No bundled default on desktop. A Desktop app OAuth client carries a
+ * `client_secret` and has no signing certificate for Google to check, so
+ * unlike the Android client, bundling one here would ship a credential every
+ * clone of this repo could use under the author's Google Cloud project.
+ * `google-oauth.json` stays required — see README "Connecting Google Drive".
+ */
+actual val bundledGoogleClientId: String? = null
+
+/**
  * Per-OS application data directory, following each platform's convention:
  * Windows %APPDATA%, macOS ~/Library/Application Support, Linux XDG_DATA_HOME.
  */

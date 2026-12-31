@@ -12,6 +12,21 @@ import okio.Path
 /** Human-readable platform name, for the About screen / logs. */
 expect val platformName: String
 
+/**
+ * A Google OAuth client id to use when no override ([OAuthConfigLoader]'s env
+ * var or JSON file) is present, or null when this platform has none.
+ *
+ * Google OAuth client ids are not secrets — they identify the app, not a
+ * user or a credential — so shipping one here is safe. What actually
+ * restricts who can use it is the signing certificate Google has on file for
+ * an Android client (there is no such restriction for a Desktop app client,
+ * which is why desktop still has no bundled default and keeps asking for
+ * `google-oauth.json`; see README "Connecting Google Drive"). A build signed
+ * with a different key than the one registered for this client still fails
+ * at Google's consent screen even with this id in place.
+ */
+expect val bundledGoogleClientId: String?
+
 /** Creates the platform's SQLDelight driver (Android: AndroidSqliteDriver, Desktop: JDBC). */
 expect fun createDatabaseDriver(): SqlDriver
 

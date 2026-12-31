@@ -1,5 +1,6 @@
 package dev.photohub.shared.auth
 
+import dev.photohub.shared.platform.bundledGoogleClientId
 import dev.photohub.shared.platform.cacheDir
 import dev.photohub.shared.platform.fileSystem
 import kotlinx.serialization.Serializable
@@ -23,6 +24,12 @@ private data class OAuthConfigFile(
  * Resolution order:
  *  1. `PHOTOHUB_GOOGLE_CLIENT_ID` environment variable (handy for development)
  *  2. `google-oauth.json` next to the app's data directory
+ *  3. [bundledGoogleClientId] — Android only; there is an OAuth client
+ *     already registered against this app's package name and signing
+ *     certificate, so Drive linking needs no setup file at all on a build
+ *     signed with the matching key. Desktop has none: a Desktop app client
+ *     has no signing certificate to check, so bundling one here would ship
+ *     a shared credential every clone of this repo could use.
  *
  * Returns a config with a blank client id when nothing is found;
  * [GoogleOAuthConfig.isConfigured] is false in that case so the UI can prompt
@@ -32,23 +39,37 @@ object OAuthConfigLoader {
 
     const val FILE_NAME = "google-oauth.json"
 
-    fun load(envClientId: String? = null): GoogleOAuthConfig {
+    /**
+     * [bundledClientId], [fileExists] and [readFile] default to the real
+     * platform/disk and are only parameters so tests can exercise every
+     * branch (missing file, unreadable file, bundled fallback) without
+     * touching whatever `google-oauth.json` actually sits on the test
+     * machine's disk.
+     */
+    fun load(
+        envClientId: String? = null,
+        bundledClientId: String? = bundledGoogleClientId,
+        fileExists: (okio.Path) -> Boolean = fileSystem::exists,
+        readFile: (okio.Path) -> String = { fileSystem.read(it) { readUtf8() } },
+    ): GoogleOAuthConfig {
         envClientId?.takeIf { it.isNotBlank() }?.let {
             return GoogleOAuthConfig(clientId = it.trim())
         }
 
         val path = cacheDir.parent?.resolve(FILE_NAME) ?: cacheDir.resolve(FILE_NAME)
-        if (!fileSystem.exists(path)) return GoogleOAuthConfig(clientId = "")
+        if (fileExists(path)) {
+            val parsed = runCatching {
+                Json { ignoreUnknownKeys = true }.decodeFromString<OAuthConfigFile>(readFile(path))
+            }.getOrNull()
+            if (parsed != null && parsed.clientId.isNotBlank()) {
+                return GoogleOAuthConfig(
+                    clientId = parsed.clientId.trim(),
+                    clientSecret = parsed.clientSecret?.takeIf { it.isNotBlank() },
+                )
+            }
+        }
 
-        val parsed = runCatching {
-            Json { ignoreUnknownKeys = true }
-                .decodeFromString<OAuthConfigFile>(fileSystem.read(path) { readUtf8() })
-        }.getOrNull() ?: return GoogleOAuthConfig(clientId = "")
-
-        return GoogleOAuthConfig(
-            clientId = parsed.clientId.trim(),
-            clientSecret = parsed.clientSecret?.takeIf { it.isNotBlank() },
-        )
+        return GoogleOAuthConfig(clientId = bundledClientId?.trim().orEmpty())
     }
 
     /** Where the user should put the file, for display in setup instructions. */
