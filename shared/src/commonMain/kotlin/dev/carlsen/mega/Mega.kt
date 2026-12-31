@@ -203,9 +203,9 @@ class Mega(
         // the same still-active rate limit again, over and over, for many
         // minutes, invisibly (the per-attempt log line is megaLogger.d(),
         // below the default INFO level). See apiRequest's dedicated backoff.
-        val rateLimitMinSleep = 1.toDuration(DurationUnit.SECONDS)
-        val rateLimitMaxSleep = 30.toDuration(DurationUnit.SECONDS)
-        const val RATE_LIMIT_RETRIES = 20
+        val rateLimitMinSleep = 5.toDuration(DurationUnit.SECONDS)
+        val rateLimitMaxSleep = 60.toDuration(DurationUnit.SECONDS)
+        const val RATE_LIMIT_RETRIES = 12
 
         private var tlsRsaAllowed = false
 
