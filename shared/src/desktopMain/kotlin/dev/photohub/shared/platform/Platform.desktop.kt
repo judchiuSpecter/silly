@@ -72,6 +72,9 @@ actual val cacheDir: Path by lazy {
     dir
 }
 
+/** No separate "external" storage concept on desktop; the app data dir already is one. */
+actual val externalFilesDir: Path by lazy { appDataDir }
+
 actual fun createLocalSource(config: SourceConfig): MediaSource? =
     LocalDirectorySource(config)
 

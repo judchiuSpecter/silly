@@ -11,6 +11,8 @@ import dev.photohub.shared.model.SourceConfig
 import dev.photohub.shared.model.SourceType
 import dev.photohub.shared.model.StorageQuota
 import dev.photohub.shared.platform.BackgroundScheduler
+import dev.photohub.shared.platform.externalFilesDir
+import dev.photohub.shared.platform.fileSystem
 import dev.photohub.shared.source.drive.DriveSourceConfig
 import dev.photohub.shared.source.mega.MegaSourceConfig
 import dev.photohub.shared.source.nas.NasSourceConfig
@@ -18,8 +20,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlin.random.Random
+import kotlin.time.Clock
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import okio.Path
 
 /**
  * Drives the sources screen: every configured source instance, plus linking,
@@ -38,6 +42,12 @@ class AccountsController(
     private val oauthConfig: GoogleOAuthConfig,
     private val uploads: UploadManager,
     private val scheduler: BackgroundScheduler = BackgroundScheduler(),
+    /** Read live so a rate change in Settings is reflected in the next auto-backup. */
+    private val maxUploadsPerHour: () -> Int = { UploadManager.DEFAULT_MAX_UPLOADS_PER_HOUR },
+    /** Applies an imported rate cap to Settings; a no-op host simply ignores it. */
+    private val applyMaxUploadsPerHour: (Int) -> Unit = {},
+    /** Where [writeAutoBackup] saves; overridable so tests use a throwaway path. */
+    private val autoBackupPath: Path = externalFilesDir.resolve(AUTO_BACKUP_FILE_NAME),
     /** Overridable so tests can use predictable ids. */
     private val generateSourceId: () -> String = { newDriveSourceId() },
 ) {
@@ -114,6 +124,8 @@ class AccountsController(
         val sources: List<SourceAccount> = emptyList(),
         /** Set after a successful action so the UI can confirm it. */
         val message: String? = null,
+        /** Set when an import failed, so the UI can show it distinctly from [message]. */
+        val importError: String? = null,
         val quotaLoading: Boolean = false,
         val oauthConfigured: Boolean = true,
         /** Where to put `google-oauth.json`, shown when OAuth is not configured. */
@@ -130,6 +142,13 @@ class AccountsController(
         val syncPromptSourceId: String? = null,
         /** True once the prompt's "Use" was tapped ("Sync now" is offered next). */
         val syncPromptChosen: Boolean = false,
+        /**
+         * True on a fresh install (no cloud/NAS sources configured yet) when the
+         * auto-backup file from a previous install is still present, so the
+         * Sources screen can offer "Restore from backup" instead of making the
+         * user re-add every source by hand.
+         */
+        val restoreOfferAvailable: Boolean = false,
     )
 
     /** Transient UI detail kept outside [State] so a storage refresh cannot lose it. */
@@ -144,6 +163,9 @@ class AccountsController(
     private var linkFailure: LinkFailure? = null
     private var syncPromptSourceId: String? = null
     private var syncPromptChosen: Boolean = false
+    private var importError: String? = null
+    /** Sticky until a restore/import/manual connect runs; see [State.restoreOfferAvailable]. */
+    private var restoreOfferDismissed = false
 
     private val _state = MutableStateFlow(buildState())
     val state: StateFlow<State> = _state.asStateFlow()
@@ -151,6 +173,109 @@ class AccountsController(
     /** Recomputes from storage; call when the screen is shown. */
     fun refresh() {
         _state.value = buildState()
+    }
+
+    /**
+     * Current sources config as an export-ready JSON string, for the Sources
+     * screen's "Export sources" button (suggested filename
+     * [EXPORT_FILE_NAME]). Never includes credentials — see
+     * [SourcesBackupCodec]'s class doc.
+     */
+    fun exportText(): String =
+        SourcesBackupCodec.serialize(repository.allSources(), maxUploadsPerHour(), nowEpochMs())
+
+    /**
+     * Imports a previously exported (or auto-backed-up) sources file.
+     *
+     * Every cloud/NAS entry comes back disabled and un-authenticated: nothing
+     * here can resume a session with no credential behind it, so
+     * [isLinked] stays false and the Sources screen naturally shows "Not
+     * connected" until the user signs back in per source — restoring
+     * settings and the upload-target/move-target/visibility choices does not
+     * require a credential, only signing back in to actually sync does. The
+     * always-present LOCAL source has no credential at all, so its settings
+     * (and enabled flag) are applied directly.
+     */
+    suspend fun importSources(text: String): Boolean {
+        val parsed = SourcesBackupCodec.deserialize(text).getOrElse {
+            importError = it.message ?: "Could not read that file."
+            publish()
+            return false
+        }
+
+        var imported = 0
+        for (entry in parsed.sources) {
+            val type = SourceType.entries.firstOrNull { it.name == entry.type } ?: continue
+            // ONEDRIVE/TAKEOUT have no implementation yet; nothing to recreate.
+            if (type !in SUPPORTED_TYPES) continue
+
+            repository.upsertCloudSource(
+                id = entry.id,
+                type = type,
+                displayName = entry.displayName,
+                configJson = entry.configJson,
+                enabled = if (type == SourceType.LOCAL) entry.enabled else false,
+                makeUploadTarget = type != SourceType.LOCAL && entry.isUploadTarget,
+            )
+            repository.setSourceVisible(entry.id, entry.showInTimeline)
+            if (entry.isMoveTarget) repository.setMoveTarget(entry.id)
+            imported++
+        }
+
+        applyMaxUploadsPerHour(parsed.maxUploadsPerHour)
+        restoreOfferDismissed = true
+        importError = null
+        message = if (imported > 0) {
+            "Imported $imported source(s). Sign in again to each cloud or NAS source to resume syncing."
+        } else {
+            "No sources were found in that file."
+        }
+        writeAutoBackup()
+        publish()
+        return true
+    }
+
+    /**
+     * Applies the auto-backup file at [autoBackupPath], offered on the
+     * Sources screen when only the always-present LOCAL source is configured
+     * and a previous install's auto-backup is still on disk. Delegates to
+     * [importSources] — cloud/NAS entries still come back needing sign-in.
+     */
+    suspend fun restoreFromAutoBackup(): Boolean {
+        val text = runCatching { fileSystem.read(autoBackupPath) { readUtf8() } }.getOrElse {
+            importError = "No backup file was found."
+            publish()
+            return false
+        }
+        return importSources(text)
+    }
+
+    /** Hides the restore offer for the rest of this session without importing anything. */
+    fun dismissRestoreOffer() {
+        restoreOfferDismissed = true
+        publish()
+    }
+
+    /**
+     * Surfaces a failure from outside [importSources]/[exportText] themselves
+     * — e.g. the SAF/file-dialog write for Export failing, or the chosen file
+     * for Import being unreadable before its text ever reaches
+     * [SourcesBackupCodec]. Shown the same way a bad import is.
+     */
+    fun reportExportFailure(error: Throwable) {
+        importError = error.message ?: "That did not work."
+        publish()
+    }
+
+    /**
+     * Best-effort copy of the current config to [autoBackupPath], called
+     * after every action that changes a source's settings or credentials so
+     * [restoreFromAutoBackup] has something recent to offer even if the user
+     * never exported by hand. See [writeSourcesAutoBackup]'s doc for why
+     * failures here are swallowed.
+     */
+    private fun writeAutoBackup() {
+        writeSourcesAutoBackup(autoBackupPath, repository.allSources(), maxUploadsPerHour(), nowEpochMs())
     }
 
     /**
@@ -284,6 +409,7 @@ class AccountsController(
                     "$displayName connected. Choose \"Use for photo sync\" to back up this device's camera roll there."
                 }
                 offerSyncPrompt(id, makeTarget)
+                writeAutoBackup()
                 publish()
                 true
             }
@@ -369,6 +495,7 @@ class AccountsController(
                 "$displayName connected. Choose \"Use for photo sync\" to back up this device's camera roll there."
             }
             offerSyncPrompt(id, makeTarget)
+            writeAutoBackup()
             publish()
             Result.success(id)
         } else {
@@ -423,6 +550,7 @@ class AccountsController(
                 makeUploadTarget = false,
             )
             message = "$displayName connected."
+            writeAutoBackup()
             publish()
             Result.success(id)
         } else {
@@ -460,6 +588,7 @@ class AccountsController(
 
         message = "${source.displayName} turned off. Sign-in details are kept."
         errors.remove(id)
+        writeAutoBackup()
         publish()
     }
 
@@ -486,6 +615,7 @@ class AccountsController(
 
         message = "${source.displayName} turned back on."
         errors.remove(id)
+        writeAutoBackup()
         publish()
     }
 
@@ -533,6 +663,10 @@ class AccountsController(
         quotas.remove(id)
         updateScheduler()
         message = "${source.displayName} entry removed."
+        // Deliberately does NOT refresh the auto-backup: it is the one action
+        // this screen cannot undo, so the last known-good snapshot (from
+        // before the delete) stays on disk as the thing "Restore from
+        // backup" would bring back if this turns out to be a mistake.
         publish()
     }
 
@@ -595,6 +729,7 @@ class AccountsController(
         )
         scheduler.setCameraUploadEnabled(true)
         message = "Local Photo Sync now writes to ${source.displayName}."
+        writeAutoBackup()
         return true
     }
 
@@ -638,6 +773,7 @@ class AccountsController(
             configJson = Json.encodeToString(next),
             enabled = existing.enabled,
         )
+        writeAutoBackup()
         publish()
     }
 
@@ -646,6 +782,7 @@ class AccountsController(
         if (repository.sourceById(id) == null) return
         repository.setSourceVisible(id, show)
         message = "${sourceDisplay(id)} ${if (show) "shown" else "hidden"} in the timeline."
+        writeAutoBackup()
         publish()
     }
 
@@ -655,6 +792,7 @@ class AccountsController(
     /** Clears a one-shot message or error after the UI has shown it. */
     fun consumeMessage() {
         message = null
+        importError = null
         errors.clear()
         errorTypes.clear()
         linkFailure = null
@@ -762,19 +900,35 @@ class AccountsController(
             }
         }
 
+        // The restore offer only makes sense before the user has (re)configured
+        // anything real: once a cloud/NAS source exists — connected or not —
+        // importing on top would risk clobbering settings they already chose.
+        val hasNonLocalSource = configured.any { it.type != SourceType.LOCAL }
+        val restoreOfferAvailable = !restoreOfferDismissed &&
+            !hasNonLocalSource &&
+            fileSystem.exists(autoBackupPath)
+
         return State(
             sources = rows,
             message = message,
+            importError = importError,
             quotaLoading = quotaLoading,
             oauthConfigured = oauthConfig.isConfigured,
             linkingId = linkingId,
             linkFailure = linkFailure,
             syncPromptSourceId = syncPromptSourceId,
             syncPromptChosen = syncPromptChosen,
+            restoreOfferAvailable = restoreOfferAvailable,
         )
     }
 
     companion object {
+        /** Suggested filename for the SAF/file-dialog export. */
+        const val EXPORT_FILE_NAME = "silly-sources.json"
+
+        /** Name of the auto-written copy under [dev.photohub.shared.platform.externalFilesDir]. */
+        const val AUTO_BACKUP_FILE_NAME = "silly-sources-backup.json"
+
         /** Provider types the sources screen can actually connect. */
         private val SUPPORTED_TYPES =
             setOf(SourceType.LOCAL, SourceType.GOOGLE_DRIVE, SourceType.MEGA, SourceType.NAS_ARCHIVE)
@@ -803,5 +957,7 @@ class AccountsController(
             }
             return "${DriveSourceConfig.SOURCE_ID}_$suffix"
         }
+
+        private fun nowEpochMs(): Long = Clock.System.now().toEpochMilliseconds()
     }
 }

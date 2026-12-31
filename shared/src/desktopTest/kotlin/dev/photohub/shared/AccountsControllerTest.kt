@@ -19,6 +19,7 @@ import dev.photohub.shared.model.LocalSourceConfig
 import dev.photohub.shared.model.SourceConfig
 import dev.photohub.shared.model.SourceType
 import dev.photohub.shared.model.StorageQuota
+import dev.photohub.shared.platform.fileSystem
 import dev.photohub.shared.source.MediaSource
 import dev.photohub.shared.source.drive.DriveSourceConfig
 import dev.photohub.shared.source.mega.MegaSourceConfig
@@ -33,6 +34,7 @@ import io.ktor.utils.io.ByteReadChannel
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.Json
+import okio.Path.Companion.toPath
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -127,7 +129,15 @@ class AccountsControllerTest {
         val store: MemStore,
         val megas: FakeMegaAccounts,
         val nas: FakeNasAccounts = FakeNasAccounts(),
+        val autoBackupPath: okio.Path = "x".toPath(),
+        val appliedMaxUploadsPerHour: MutableList<Int> = mutableListOf(),
     )
+
+    private fun tempAutoBackupPath(): okio.Path = java.nio.file.Files
+        .createTempDirectory("accounts-backup")
+        .resolve("silly-sources-backup.json")
+        .toString()
+        .toPath()
 
     private fun db(): PhotoHubDatabase {
         val driver = JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY)
@@ -181,6 +191,8 @@ class AccountsControllerTest {
         val megas = FakeMegaAccounts()
         val nas = FakeNasAccounts()
         val uploads = UploadManager(database, now = { 0L })
+        val autoBackupPath = tempAutoBackupPath()
+        val appliedMaxUploadsPerHour = mutableListOf<Int>()
         val controller = AccountsController(
             repository = repository,
             drives = factory,
@@ -188,9 +200,19 @@ class AccountsControllerTest {
             nas = nas,
             oauthConfig = config,
             uploads = uploads,
+            applyMaxUploadsPerHour = { appliedMaxUploadsPerHour += it },
+            autoBackupPath = autoBackupPath,
             generateSourceId = generateSourceId,
         )
-        return Harness(controller, repository, store, megas, nas)
+        return Harness(
+            controller,
+            repository,
+            store,
+            megas,
+            nas,
+            autoBackupPath = autoBackupPath,
+            appliedMaxUploadsPerHour = appliedMaxUploadsPerHour,
+        )
     }
 
     private fun Harness.driveSources() =
@@ -680,5 +702,127 @@ class AccountsControllerTest {
 
         assertEquals("Google Drive (other@example.com)", h.account(id).displayName)
         assertEquals(LinkState.LINKED, h.account(id).state)
+    }
+
+    @Test
+    fun exportedTextNeverContainsCredentials() = runTest {
+        val h = build()
+        h.controller.linkDrive()
+        val id = h.driveSources().single().id
+        h.controller.setUploadTarget(id)
+
+        val text = h.controller.exportText()
+
+        // The only place a refresh token exists is the credential store; the
+        // export must never carry it even by accident. Checked as a quoted
+        // value, not a bare substring: "exportedAtEpochMs" itself contains
+        // "rt" (expo-RT-edAtEpochMs), which would be a false positive.
+        assertTrue(!text.contains("\"rt\""), "export leaked the refresh token")
+        assertTrue(!text.contains("refreshToken"))
+        assertTrue(text.contains("\"version\""))
+        assertTrue(text.contains(id))
+    }
+
+    @Test
+    fun importRestoresSettingsButLeavesEverythingUnauthenticated() = runTest {
+        val source = build()
+        source.controller.linkDrive()
+        val driveId = source.driveSources().single().id
+        source.controller.setUploadTarget(driveId)
+        val exported = source.controller.exportText()
+
+        // A separate controller/repository stands in for a fresh install: no
+        // credential store entry exists for driveId, so the import cannot
+        // resume a session even though the row comes back.
+        val fresh = build()
+        val imported = fresh.controller.importSources(exported)
+
+        assertTrue(imported)
+        val restored = fresh.repository.sourceById(driveId)!!
+        assertTrue(restored.isUploadTarget, "upload-target choice should survive the round trip")
+        assertTrue(!fresh.store.v.containsKey("$driveId.refreshToken"), "no credential was created")
+        assertEquals(LinkState.NOT_LINKED, fresh.account(driveId).state)
+    }
+
+    @Test
+    fun importRejectsAFileWithNoVersionField() = runTest {
+        val h = build()
+
+        val imported = h.controller.importSources("""{"sources":[]}""")
+
+        assertTrue(!imported)
+        assertTrue(h.controller.state.value.importError!!.contains("version", ignoreCase = true))
+        assertTrue(h.repository.allSources().isEmpty())
+    }
+
+    @Test
+    fun importRejectsGarbageWithAReadableError() = runTest {
+        val h = build()
+
+        val imported = h.controller.importSources("not even json")
+
+        assertTrue(!imported)
+        assertTrue(h.controller.state.value.importError != null)
+    }
+
+    @Test
+    fun everyMutationRefreshesTheAutoBackupFile() = runTest {
+        val h = build()
+
+        h.controller.linkDrive()
+
+        assertTrue(fileSystem.exists(h.autoBackupPath), "linking should write the auto-backup")
+        val firstText = fileSystem.read(h.autoBackupPath) { readUtf8() }
+        assertTrue(!firstText.contains("\"rt\""), "auto-backup must never contain the refresh token")
+
+        val driveId = h.driveSources().single().id
+        h.controller.setUploadTarget(driveId)
+        val secondText = fileSystem.read(h.autoBackupPath) { readUtf8() }
+        assertTrue(secondText.contains("\"isUploadTarget\": true"))
+    }
+
+    @Test
+    fun restoreOfferAppearsOnlyWhenNoRealSourceExistsAndABackupFileDoesExist() = runTest {
+        val h = build()
+        assertTrue(!h.controller.state.value.restoreOfferAvailable, "nothing to restore yet")
+
+        h.controller.linkDrive()
+        // The auto-backup file now exists, but a real source is already
+        // configured, so re-offering a restore on top of it would risk
+        // clobbering what the user just set up.
+        assertTrue(!h.controller.state.value.restoreOfferAvailable)
+
+        h.controller.deleteSource(h.driveSources().single().id)
+        assertTrue(h.controller.state.value.restoreOfferAvailable, "fresh again, with a backup on disk")
+    }
+
+    @Test
+    fun restoringFromAutoBackupReimportsAndDismissesTheOffer() = runTest {
+        val h = build()
+        h.controller.linkDrive()
+        val driveId = h.driveSources().single().id
+        h.controller.setUploadTarget(driveId)
+        h.controller.deleteSource(driveId)
+        assertTrue(h.controller.state.value.restoreOfferAvailable)
+
+        val restored = h.controller.restoreFromAutoBackup()
+
+        assertTrue(restored)
+        assertTrue(!h.controller.state.value.restoreOfferAvailable)
+        assertTrue(h.repository.sourceById(driveId)!!.isUploadTarget)
+        assertEquals(LinkState.NOT_LINKED, h.account(driveId).state)
+    }
+
+    @Test
+    fun dismissingTheRestoreOfferHidesItWithoutImporting() = runTest {
+        val h = build()
+        h.controller.linkDrive()
+        h.controller.deleteSource(h.driveSources().single().id)
+        assertTrue(h.controller.state.value.restoreOfferAvailable)
+
+        h.controller.dismissRestoreOffer()
+
+        assertTrue(!h.controller.state.value.restoreOfferAvailable)
+        assertTrue(h.repository.allSources().isEmpty())
     }
 }

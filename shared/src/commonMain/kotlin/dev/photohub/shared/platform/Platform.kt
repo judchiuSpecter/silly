@@ -69,6 +69,21 @@ expect val fileSystem: FileSystem
 expect val cacheDir: Path
 
 /**
+ * Directory for the auto-written sources config backup.
+ *
+ * On Android this is `getExternalFilesDir(null)`: app-specific storage that
+ * survives a plain "clear cache" (unlike [cacheDir]) and is reachable over
+ * USB/MTP for a manual copy. It is still removed on a full uninstall, same as
+ * internal storage — the auto-copy is a convenience for "clear data" or a
+ * device-migration tool that preserves app-specific external storage, not a
+ * substitute for the explicit JSON export via Storage Access Framework, whose
+ * whole point is surviving an uninstall because the user chooses where it is
+ * saved. On desktop this is the same per-OS app data directory the database
+ * already lives in.
+ */
+expect val externalFilesDir: Path
+
+/**
  * Builds the device-local photo source (MediaStore on Android, directory walk on
  * desktop). Returns null on platforms with no local camera roll.
  */
