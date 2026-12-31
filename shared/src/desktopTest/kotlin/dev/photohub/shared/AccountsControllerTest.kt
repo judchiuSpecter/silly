@@ -15,11 +15,14 @@ import dev.photohub.shared.data.MediaRepository
 import dev.photohub.shared.data.UploadManager
 import dev.photohub.shared.data.UploadTarget
 import dev.photohub.shared.db.PhotoHubDatabase
+import dev.photohub.shared.model.LocalSourceConfig
 import dev.photohub.shared.model.SourceConfig
 import dev.photohub.shared.model.SourceType
 import dev.photohub.shared.model.StorageQuota
 import dev.photohub.shared.source.MediaSource
 import dev.photohub.shared.source.drive.DriveSourceConfig
+import dev.photohub.shared.source.mega.MegaSourceConfig
+import dev.photohub.shared.source.nas.NasSourceConfig
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
@@ -32,6 +35,7 @@ import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.Json
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -458,6 +462,194 @@ class AccountsControllerTest {
         val card = h.controller.state.value.sources.single { it.type == SourceType.MEGA }
         assertTrue(card.error!!.contains("Invalid credentials"))
         assertEquals(LinkState.NOT_LINKED, card.state)
+    }
+
+    @Test
+    fun failedMegaLinkReturnsFailureSoTheDialogCanStayOpen() = runTest {
+        val h = build()
+        h.megas.failLink = true
+
+        val result = h.controller.linkMega("jud@mega.example", "wrong")
+
+        // The dialog keys off this result: failure keeps it open with the
+        // typed fields intact and this reason shown inline.
+        assertTrue(result.isFailure)
+        assertTrue(result.exceptionOrNull()!!.message!!.contains("Invalid credentials"))
+        val failure = h.controller.state.value.linkFailure!!
+        assertEquals(SourceType.MEGA, failure.type)
+        assertTrue(failure.message.contains("Invalid credentials"))
+        // A first failure always reveals the 2FA field.
+        assertTrue(failure.needsMfa)
+        assertTrue(h.repository.allSources().none { it.type == SourceType.MEGA })
+    }
+
+    @Test
+    fun failedNasLinkReturnsFailureWithInlineReason() = runTest {
+        val h = build()
+        h.nas.failLink = true
+
+        val result = h.controller.linkNas("nas.example", "jud", "wrong", "/share/Photos")
+
+        assertTrue(result.isFailure)
+        val failure = h.controller.state.value.linkFailure!!
+        assertEquals(SourceType.NAS_ARCHIVE, failure.type)
+        assertTrue(failure.message.contains("Could not connect"))
+        assertFalse(failure.needsMfa)
+    }
+
+    @Test
+    fun successfulMegaLinkWithCodeRemembersThatMfaWasNeeded() = runTest {
+        val h = build()
+        h.controller.linkMega("jud@mega.example", "secret", mfa = "123456")
+
+        val source = h.repository.allSources().single { it.type == SourceType.MEGA }
+        val config: MegaSourceConfig = Json.decodeFromString(source.configJson)
+        assertEquals("jud@mega.example", config.accountEmail)
+        assertTrue(config.needsMfa)
+        assertTrue(h.account(source.id).megaNeedsMfa)
+    }
+
+    @Test
+    fun megaPrefillComesFromConfigJsonNotTheDisplayName() = runTest {
+        val h = build()
+        h.repository.upsertCloudSource(
+            id = "mega_seed",
+            type = SourceType.MEGA,
+            displayName = "Something entirely unrelated",
+            configJson = Json.encodeToString(
+                MegaSourceConfig(accountEmail = "jud@mega.example", needsMfa = true),
+            ),
+            enabled = true,
+        )
+        h.controller.refresh()
+
+        val account = h.account("mega_seed")
+        assertEquals("jud@mega.example", account.accountEmail)
+        assertTrue(account.megaNeedsMfa)
+    }
+
+    @Test
+    fun nasPrefillComesFromConfigJsonNotTheDisplayName() = runTest {
+        val h = build()
+        h.repository.upsertCloudSource(
+            id = "nas_seed",
+            type = SourceType.NAS_ARCHIVE,
+            displayName = "Whatever label",
+            configJson = Json.encodeToString(
+                NasSourceConfig(
+                    host = "nas.example",
+                    port = 2222,
+                    username = "jud",
+                    remotePath = "/share/Media",
+                ),
+            ),
+            enabled = true,
+        )
+        h.controller.refresh()
+
+        val account = h.account("nas_seed")
+        assertEquals("nas.example", account.nasHost)
+        assertEquals("jud", account.nasUsername)
+        assertEquals("/share/Media", account.nasRemotePath)
+        assertEquals(2222, account.nasPort)
+    }
+
+    @Test
+    fun successfulLinkArmsSyncPromptButNeverSetsTheTarget() = runTest {
+        val h = build()
+        h.controller.linkDrive()
+
+        val source = h.driveSources().single()
+        // The prompt is armed, but linking alone must not select a target.
+        assertEquals(source.id, h.controller.state.value.syncPromptSourceId)
+        assertFalse(h.controller.state.value.syncPromptChosen)
+        assertNull(h.repository.uploadTarget())
+
+        h.controller.acceptSyncPrompt()
+
+        assertEquals(source.id, h.repository.uploadTarget()?.id)
+        assertTrue(h.controller.state.value.syncPromptChosen)
+        // The prompt stays up in its "Sync now" form until dismissed.
+        assertEquals(source.id, h.controller.state.value.syncPromptSourceId)
+
+        h.controller.syncNowFromPrompt()
+        assertNull(h.controller.state.value.syncPromptSourceId)
+    }
+
+    @Test
+    fun dismissingTheSyncPromptLeavesTheTargetUnset() = runTest {
+        val h = build()
+        h.controller.linkMega("jud@mega.example", "secret")
+
+        assertTrue(h.controller.state.value.syncPromptSourceId != null)
+        h.controller.dismissSyncPrompt()
+
+        assertNull(h.controller.state.value.syncPromptSourceId)
+        assertNull(h.repository.uploadTarget())
+    }
+
+    @Test
+    fun noSyncPromptWhenAnotherSourceIsAlreadyTheTarget() = runTest {
+        val h = build()
+        h.controller.linkDrive()
+        val driveId = h.driveSources().single().id
+        h.controller.setUploadTarget(driveId)
+
+        h.controller.linkMega("jud@mega.example", "secret")
+
+        assertNull(h.controller.state.value.syncPromptSourceId)
+        assertEquals(driveId, h.repository.uploadTarget()?.id)
+    }
+
+    @Test
+    fun nasLinkDoesNotArmTheSyncPrompt() = runTest {
+        // NAS is read-only and can never be a Local Photo Sync target, so a
+        // "Use for Local Photo Sync?" prompt would have no working answer.
+        val h = build()
+        val result = h.controller.linkNas("nas.example", "jud", "secret", "/share/Photos")
+
+        assertTrue(result.isSuccess)
+        assertTrue(h.repository.allSources().any { it.type == SourceType.NAS_ARCHIVE })
+        assertNull(h.controller.state.value.syncPromptSourceId)
+        assertNull(h.repository.uploadTarget())
+    }
+
+    @Test
+    fun localRootsAndBucketsPersistThroughTheController() = runTest {
+        val h = build()
+        h.repository.ensureLocalSource()
+
+        h.controller.setLocalRoots(listOf("/pics", "/pics", "  "))
+        var stored: LocalSourceConfig = Json.decodeFromString(
+            h.repository.sourceById(LocalSourceConfig.SOURCE_ID)!!.configJson,
+        )
+        assertEquals(listOf("/pics"), stored.roots)
+
+        val known = listOf("DCIM/Camera", "Pictures", "Pictures/Screenshots")
+        h.controller.setLocalIncludeBuckets(listOf("DCIM/Camera"))
+        stored = Json.decodeFromString(
+            h.repository.sourceById(LocalSourceConfig.SOURCE_ID)!!.configJson,
+        )
+        assertEquals(listOf("DCIM/Camera"), stored.includeBuckets)
+
+        // Unchecking from the "all" state materialises all-but-that bucket…
+        h.controller.setLocalIncludeBuckets(emptyList())
+        h.controller.toggleLocalBucket("Pictures", known)
+        stored = Json.decodeFromString(
+            h.repository.sourceById(LocalSourceConfig.SOURCE_ID)!!.configJson,
+        )
+        assertEquals(listOf("DCIM/Camera", "Pictures/Screenshots"), stored.includeBuckets)
+
+        // …and re-checking it collapses back to the canonical empty list.
+        h.controller.toggleLocalBucket("Pictures", known)
+        stored = Json.decodeFromString(
+            h.repository.sourceById(LocalSourceConfig.SOURCE_ID)!!.configJson,
+        )
+        assertEquals(emptyList(), stored.includeBuckets)
+        assertEquals(
+            emptyList(),
+            h.account(LocalSourceConfig.SOURCE_ID).localConfig!!.includeBuckets,
+        )
     }
 
     @Test

@@ -75,6 +75,47 @@ expect val cacheDir: Path
 expect fun createLocalSource(config: SourceConfig): MediaSource?
 
 /**
+ * A folder the desktop local source might index, offered as a preset checkbox
+ * in Sources. [mediaCount] is the number of supported image/video files found
+ * under [path] at scan time, so an empty preset can be recognised as such
+ * before it is enabled.
+ */
+data class LocalFolderCandidate(
+    val path: String,
+    val label: String,
+    val mediaCount: Int,
+)
+
+/**
+ * One Android MediaStore bucket (a folder media lives in), offered as a
+ * checkbox in Sources. [bucket] is the id stored in
+ * `LocalSourceConfig.includeBuckets` (relative path, e.g. `DCIM/Camera`).
+ */
+data class MediaBucketCandidate(
+    val bucket: String,
+    val mediaCount: Int,
+)
+
+/**
+ * Detected desktop folder presets (Pictures/Photos/Images/DCIM plus the XDG
+ * pictures directory) that exist on this machine, with media counts.
+ * Empty on Android, where buckets are offered instead.
+ */
+expect fun desktopLocalFolderCandidates(): List<LocalFolderCandidate>
+
+/**
+ * MediaStore buckets present on this device, with item counts. Empty on
+ * desktop, which has no media index.
+ */
+expect fun androidMediaBuckets(): List<MediaBucketCandidate>
+
+/**
+ * Lets the user pick one folder for the desktop local source. Returns its
+ * absolute path, or null when cancelled / on Android (which offers buckets).
+ */
+expect fun pickDesktopFolder(): String?
+
+/**
  * Renders a downscaled thumbnail of [sourceRef] into [target] as JPEG, with its
  * longest edge capped at [maxEdge] pixels and aspect ratio preserved.
  *

@@ -6,6 +6,7 @@ import dev.photohub.shared.auth.MegaAccounts
 import dev.photohub.shared.auth.NasAccounts
 import dev.photohub.shared.auth.GoogleOAuthConfig
 import dev.photohub.shared.auth.OAuthConfigLoader
+import dev.photohub.shared.model.LocalSourceConfig
 import dev.photohub.shared.model.SourceConfig
 import dev.photohub.shared.model.SourceType
 import dev.photohub.shared.model.StorageQuota
@@ -80,6 +81,33 @@ class AccountsController(
         val syncError: String? = null,
         /** Queued/running/failed/unqueued camera-upload counts, non-zero only for the upload target. */
         val queueStatus: UploadManager.QueueStatus = UploadManager.QueueStatus(),
+        /**
+         * Non-secret link-dialog prefill, decoded from this source's
+         * `configJson` (never parsed back out of [displayName], which is a
+         * human label the user cannot be expected to keep machine-readable).
+         */
+        val accountEmail: String? = null,
+        val nasHost: String = "",
+        val nasUsername: String = "",
+        val nasRemotePath: String = "/share/Photos",
+        val nasPort: Int = 22,
+        /** Whether this MEGA account previously needed a 2FA code to sign in. */
+        val megaNeedsMfa: Boolean = false,
+        /** Decoded local-source config (roots / buckets), for LOCAL sources. */
+        val localConfig: LocalSourceConfig? = null,
+    )
+
+    /**
+     * The most recent link attempt that failed. Kept in state (not just on the
+     * source card) so the still-open link dialog can show the reason inline
+     * and keep every field the user typed.
+     */
+    data class LinkFailure(
+        val sourceId: String?,
+        val type: SourceType,
+        val message: String,
+        /** MEGA only: the dialog should reveal its 2FA field now. */
+        val needsMfa: Boolean = false,
     )
 
     data class State(
@@ -90,6 +118,18 @@ class AccountsController(
         val oauthConfigured: Boolean = true,
         /** Where to put `google-oauth.json`, shown when OAuth is not configured. */
         val setupPath: String = OAuthConfigLoader.expectedPath(),
+        /** Source currently linking, including a not-yet-created new source. */
+        val linkingId: String? = null,
+        /** Last failed link attempt, for the dialog's inline error. */
+        val linkFailure: LinkFailure? = null,
+        /**
+         * One-shot post-connect prompt: a Drive/MEGA source that was just
+         * linked while no upload target existed. Cleared by "Not now", by
+         * choosing the target from its card, or after "Sync now".
+         */
+        val syncPromptSourceId: String? = null,
+        /** True once the prompt's "Use" was tapped ("Sync now" is offered next). */
+        val syncPromptChosen: Boolean = false,
     )
 
     /** Transient UI detail kept outside [State] so a storage refresh cannot lose it. */
@@ -101,6 +141,9 @@ class AccountsController(
     private val quotas = mutableMapOf<String, StorageQuota>()
     private var quotaLoading = false
     private var message: String? = null
+    private var linkFailure: LinkFailure? = null
+    private var syncPromptSourceId: String? = null
+    private var syncPromptChosen: Boolean = false
 
     private val _state = MutableStateFlow(buildState())
     val state: StateFlow<State> = _state.asStateFlow()
@@ -184,23 +227,26 @@ class AccountsController(
      * is created (or re-enabled) and, if it is the first cloud, made the camera
      * upload target.
      */
-    suspend fun linkDrive(sourceId: String? = null) {
+    suspend fun linkDrive(sourceId: String? = null): Boolean {
         if (!oauthConfig.isConfigured) {
             val id = sourceId ?: DriveSourceConfig.SOURCE_ID
-            errors[id] = "No Google OAuth client ID found. See README → Connecting Google Drive."
+            val reason = "No Google OAuth client ID found. See README → Connecting Google Drive."
+            errors[id] = reason
             errorTypes[id] = SourceType.GOOGLE_DRIVE
+            linkFailure = LinkFailure(id, SourceType.GOOGLE_DRIVE, reason)
             publish()
-            return
+            return false
         }
 
         val id = sourceId ?: generateSourceId()
         linkingId = id
         errors.remove(id)
+        linkFailure = null
         errorTypes[id] = SourceType.GOOGLE_DRIVE
         publish()
 
         val account = drives.forSource(id)
-        when (val outcome = account.link.link()) {
+        return when (val outcome = account.link.link()) {
             is DriveLinkCoordinator.Outcome.Success -> {
                 linkingId = null
 
@@ -237,14 +283,31 @@ class AccountsController(
                 } else {
                     "$displayName connected. Choose \"Use for photo sync\" to back up this device's camera roll there."
                 }
+                offerSyncPrompt(id, makeTarget)
                 publish()
+                true
             }
 
             is DriveLinkCoordinator.Outcome.Failed -> {
                 linkingId = null
                 errors[id] = outcome.reason
+                linkFailure = LinkFailure(id, SourceType.GOOGLE_DRIVE, outcome.reason)
                 publish()
+                false
             }
+        }
+    }
+
+    /**
+     * Arms the one-shot post-connect prompt when a freshly linked uploadable
+     * source is not the target and nothing else is either. Linking itself
+     * never sets the target — only the prompt's explicit "Use" tap does.
+     * (NAS never arms it: it is read-only and can never be a sync target.)
+     */
+    private fun offerSyncPrompt(id: String, isExistingTarget: Boolean) {
+        if (!isExistingTarget && repository.uploadTarget() == null) {
+            syncPromptSourceId = id
+            syncPromptChosen = false
         }
     }
 
@@ -260,18 +323,19 @@ class AccountsController(
         password: String,
         mfa: String? = null,
         sourceId: String? = null,
-    ) {
+    ): Result<String> {
         val id = sourceId ?: ("mega_" + Random.nextBytes(4).joinToString("") { byte ->
             (byte.toInt() and 0xff).toString(16).padStart(2, '0')
         })
         linkingId = id
         errors.remove(id)
+        linkFailure = null
         errorTypes[id] = SourceType.MEGA
         publish()
 
         val outcome = megas.link(id, email, password, mfa)
         val label = outcome.getOrNull()?.ifBlank { "MEGA" }
-        if (label != null) {
+        return if (label != null) {
             linkingId = null
             val displayName = "MEGA ($label)"
 
@@ -279,7 +343,13 @@ class AccountsController(
             val previousConfig = existing?.configJson?.let { json ->
                 runCatching { Json.decodeFromString<MegaSourceConfig>(json) }.getOrNull()
             }
-            val config = (previousConfig ?: MegaSourceConfig()).copy(accountEmail = label)
+            val config = (previousConfig ?: MegaSourceConfig()).copy(
+                accountEmail = label,
+                // Remember that this account needed 2FA so the dialog can
+                // show the field expanded next time (the code itself is
+                // never stored).
+                needsMfa = previousConfig?.needsMfa == true || !mfa.isNullOrBlank(),
+            )
 
             // See the matching comment in linkDrive(): only a re-link of a
             // source that was already the target stays one.
@@ -298,11 +368,20 @@ class AccountsController(
             } else {
                 "$displayName connected. Choose \"Use for photo sync\" to back up this device's camera roll there."
             }
+            offerSyncPrompt(id, makeTarget)
+            publish()
+            Result.success(id)
         } else {
             linkingId = null
-            errors[id] = outcome.exceptionOrNull()?.message ?: "Could not connect to MEGA."
+            val reason = outcome.exceptionOrNull()?.message ?: "Could not connect to MEGA."
+            errors[id] = reason
+            // Any first failure reveals the 2FA field: a missing code is the
+            // most common cause, and the dialog stays open with its fields
+            // intact so the user can just add it and retry.
+            linkFailure = LinkFailure(id, SourceType.MEGA, reason, needsMfa = true)
+            publish()
+            Result.failure(IllegalStateException(reason))
         }
-        publish()
     }
 
     /**
@@ -317,18 +396,19 @@ class AccountsController(
         remotePath: String,
         port: Int = 22,
         sourceId: String? = null,
-    ) {
+    ): Result<String> {
         val id = sourceId ?: ("nas_" + Random.nextBytes(4).joinToString("") { byte ->
             (byte.toInt() and 0xff).toString(16).padStart(2, '0')
         })
         linkingId = id
         errors.remove(id)
+        linkFailure = null
         errorTypes[id] = SourceType.NAS_ARCHIVE
         publish()
 
         val outcome = nas.link(id, host, port, username, password, remotePath)
         val label = outcome.getOrNull()
-        if (label != null) {
+        return if (label != null) {
             linkingId = null
             val displayName = "NAS ($label)"
             val config = NasSourceConfig(host = host, port = port, username = username, remotePath = remotePath)
@@ -343,11 +423,16 @@ class AccountsController(
                 makeUploadTarget = false,
             )
             message = "$displayName connected."
+            publish()
+            Result.success(id)
         } else {
             linkingId = null
-            errors[id] = outcome.exceptionOrNull()?.message ?: "Could not connect to the NAS."
+            val reason = outcome.exceptionOrNull()?.message ?: "Could not connect to the NAS."
+            errors[id] = reason
+            linkFailure = LinkFailure(id, SourceType.NAS_ARCHIVE, reason)
+            publish()
+            Result.failure(IllegalStateException(reason))
         }
-        publish()
     }
 
     /**
@@ -367,6 +452,10 @@ class AccountsController(
         )
         if (source.isUploadTarget) repository.clearUploadTarget(id)
         if (source.isMoveTarget) repository.clearMoveTarget(id)
+        if (syncPromptSourceId == id) {
+            syncPromptSourceId = null
+            syncPromptChosen = false
+        }
         updateScheduler()
 
         message = "${source.displayName} turned off. Sign-in details are kept."
@@ -435,6 +524,10 @@ class AccountsController(
         clearCredentials(source)
         repository.deleteSource(id)
         if (linkingId == id) linkingId = null
+        if (syncPromptSourceId == id) {
+            syncPromptSourceId = null
+            syncPromptChosen = false
+        }
         errors.remove(id)
         errorTypes.remove(id)
         quotas.remove(id)
@@ -445,8 +538,52 @@ class AccountsController(
 
     /** Makes this cloud the destination for Local Photo Sync. Exactly one may be. */
     fun setUploadTarget(id: String) {
-        val source = repository.sourceById(id) ?: return
-        if (source.type !in setOf(SourceType.GOOGLE_DRIVE, SourceType.MEGA) || !source.enabled) return
+        if (!applyUploadTarget(id)) return
+        // Choosing it from the source card answers the post-connect prompt
+        // too; the card itself then offers "Sync now".
+        if (syncPromptSourceId == id) {
+            syncPromptSourceId = null
+            syncPromptChosen = false
+        }
+        publish()
+    }
+
+    /** The prompt's explicit "Use" tap: the only path that arms the prompt's source. */
+    fun acceptSyncPrompt() {
+        val id = syncPromptSourceId ?: return
+        if (!applyUploadTarget(id)) {
+            dismissSyncPrompt()
+            return
+        }
+        syncPromptChosen = true
+        publish()
+    }
+
+    /** The prompt's "Not now": one-shot, so it is never offered again for this link. */
+    fun dismissSyncPrompt() {
+        syncPromptSourceId = null
+        syncPromptChosen = false
+        publish()
+    }
+
+    /** "Sync now" after choosing via the prompt; also closes the prompt. */
+    fun syncNowFromPrompt() {
+        uploadNow()
+        syncPromptSourceId = null
+        syncPromptChosen = false
+        publish()
+    }
+
+    /** Clears the inline link-dialog error (e.g. when the dialog is dismissed). */
+    fun clearLinkFailure() {
+        linkFailure = null
+        publish()
+    }
+
+    /** Sets the upload target without publishing; returns false when refused. */
+    private fun applyUploadTarget(id: String): Boolean {
+        val source = repository.sourceById(id) ?: return false
+        if (source.type !in setOf(SourceType.GOOGLE_DRIVE, SourceType.MEGA) || !source.enabled) return false
 
         repository.upsertCloudSource(
             id = id,
@@ -458,6 +595,49 @@ class AccountsController(
         )
         scheduler.setCameraUploadEnabled(true)
         message = "Local Photo Sync now writes to ${source.displayName}."
+        return true
+    }
+
+    /** Replaces the desktop local source's folder roots. */
+    fun setLocalRoots(roots: List<String>) {
+        updateLocalConfig { it.copy(roots = roots.map { r -> r.trim() }.filter { r -> r.isNotEmpty() }.distinct()) }
+    }
+
+    /** Replaces the Android local source's bucket allow-list (empty = all). */
+    fun setLocalIncludeBuckets(buckets: List<String>) {
+        updateLocalConfig { it.copy(includeBuckets = buckets.distinct()) }
+    }
+
+    /**
+     * Toggles one Android bucket checkbox, where an empty current list means
+     * every bucket in [knownBuckets] (see [LocalSourceConfig.toggleIncludedBucket]).
+     */
+    fun toggleLocalBucket(bucket: String, knownBuckets: List<String>) {
+        updateLocalConfig { config ->
+            config.copy(
+                includeBuckets = LocalSourceConfig.toggleIncludedBucket(
+                    current = config.includeBuckets,
+                    bucket = bucket,
+                    allBuckets = knownBuckets,
+                ),
+            )
+        }
+    }
+
+    private fun updateLocalConfig(transform: (LocalSourceConfig) -> LocalSourceConfig) {
+        val existing = repository.sourceById(LocalSourceConfig.SOURCE_ID)
+            ?: repository.ensureLocalSource()
+        val current = runCatching { Json.decodeFromString<LocalSourceConfig>(existing.configJson) }
+            .getOrElse { LocalSourceConfig() }
+        val next = transform(current)
+        if (next == current) return
+        repository.upsertCloudSource(
+            id = existing.id,
+            type = SourceType.LOCAL,
+            displayName = existing.displayName,
+            configJson = Json.encodeToString(next),
+            enabled = existing.enabled,
+        )
         publish()
     }
 
@@ -477,6 +657,7 @@ class AccountsController(
         message = null
         errors.clear()
         errorTypes.clear()
+        linkFailure = null
         publish()
     }
 
@@ -492,6 +673,29 @@ class AccountsController(
         val configured = repository.allSources()
         val rows = configured.map { source ->
             val linked = isLinked(source)
+            // Link-dialog prefill comes from the stored config, never from
+            // the display name: labels are for humans and may be renamed.
+            val megaConfig = if (source.type == SourceType.MEGA) {
+                runCatching { Json.decodeFromString<MegaSourceConfig>(source.configJson) }.getOrNull()
+            } else {
+                null
+            }
+            val driveConfig = if (source.type == SourceType.GOOGLE_DRIVE) {
+                runCatching { Json.decodeFromString<DriveSourceConfig>(source.configJson) }.getOrNull()
+            } else {
+                null
+            }
+            val nasConfig = if (source.type == SourceType.NAS_ARCHIVE) {
+                runCatching { Json.decodeFromString<NasSourceConfig>(source.configJson) }.getOrNull()
+            } else {
+                null
+            }
+            val localConfig = if (source.type == SourceType.LOCAL) {
+                runCatching { Json.decodeFromString<LocalSourceConfig>(source.configJson) }
+                    .getOrElse { LocalSourceConfig() }
+            } else {
+                null
+            }
             SourceAccount(
                 id = source.id,
                 type = source.type,
@@ -522,6 +726,13 @@ class AccountsController(
                 } else {
                     UploadManager.QueueStatus()
                 },
+                accountEmail = megaConfig?.accountEmail ?: driveConfig?.accountEmail,
+                nasHost = nasConfig?.host.orEmpty(),
+                nasUsername = nasConfig?.username.orEmpty(),
+                nasRemotePath = nasConfig?.remotePath?.takeIf { it.isNotBlank() } ?: "/share/Photos",
+                nasPort = nasConfig?.port ?: 22,
+                megaNeedsMfa = megaConfig?.needsMfa == true,
+                localConfig = localConfig,
             )
         }.toMutableList()
 
@@ -556,6 +767,10 @@ class AccountsController(
             message = message,
             quotaLoading = quotaLoading,
             oauthConfigured = oauthConfig.isConfigured,
+            linkingId = linkingId,
+            linkFailure = linkFailure,
+            syncPromptSourceId = syncPromptSourceId,
+            syncPromptChosen = syncPromptChosen,
         )
     }
 

@@ -47,16 +47,30 @@ class MediaStoreSource(
     override suspend fun list(cursor: String?): Result<MediaPage> =
         withContext(Dispatchers.IO) {
             runCatching {
+                // The cursor is a *raw* MediaStore offset: bucket filtering
+                // happens while reading, so a page of filtered items can come
+                // from more than one raw batch. Advancing by the raw count
+                // (not the filtered size) keeps paging stable either way.
                 val offset = cursor?.toIntOrNull() ?: 0
-                val items = query(offset, PAGE_SIZE)
+                val items = mutableListOf<RemoteMedia>()
+                var rawOffset = offset
+                var exhausted = false
+                while (items.size < PAGE_SIZE && !exhausted) {
+                    val raw = queryRaw(rawOffset, PAGE_SIZE)
+                    rawOffset += raw.rawCount
+                    items += raw.items
+                    exhausted = raw.rawCount < PAGE_SIZE
+                }
                 MediaPage(
                     items = items,
-                    nextCursor = if (items.size < PAGE_SIZE) null else (offset + items.size).toString(),
+                    nextCursor = if (exhausted) null else rawOffset.toString(),
                 )
             }
         }
 
-    private fun query(offset: Int, limit: Int): List<RemoteMedia> {
+    private data class RawPage(val items: List<RemoteMedia>, val rawCount: Int)
+
+    private fun queryRaw(offset: Int, limit: Int): RawPage {
         val resolver = AndroidPlatform.appContext.contentResolver
 
         // Query images and videos together from the unified "files" collection so
@@ -73,6 +87,8 @@ class MediaStoreSource(
             MediaStore.Files.FileColumns.DATE_TAKEN,
             MediaStore.Files.FileColumns.DATE_MODIFIED,
             MediaStore.Files.FileColumns.MEDIA_TYPE,
+            MediaStore.MediaColumns.RELATIVE_PATH,
+            MediaStore.MediaColumns.BUCKET_DISPLAY_NAME,
         )
 
         val mediaTypes = buildList {
@@ -95,7 +111,7 @@ class MediaStoreSource(
 
         return queryPaged(collection, projection, selection, sortOrder, limit, offset)
             ?.use { c -> readAll(c) }
-            ?: emptyList()
+            ?: RawPage(items = emptyList(), rawCount = 0)
     }
 
     /**
@@ -135,7 +151,7 @@ class MediaStoreSource(
         return resolver.query(collection, projection, args, null)
     }
 
-    private fun readAll(c: Cursor): List<RemoteMedia> {
+    private fun readAll(c: Cursor): RawPage {
         val idCol = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns._ID)
         val nameCol = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns.DISPLAY_NAME)
         val mimeCol = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns.MIME_TYPE)
@@ -145,9 +161,20 @@ class MediaStoreSource(
         val takenCol = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns.DATE_TAKEN)
         val modifiedCol = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns.DATE_MODIFIED)
         val typeCol = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns.MEDIA_TYPE)
+        // RELATIVE_PATH only exists from Android 10; older cursors simply have
+        // no such column, in which case the leaf bucket name is all we get.
+        val relativeCol = c.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+        val bucketCol = c.getColumnIndex(MediaStore.MediaColumns.BUCKET_DISPLAY_NAME)
 
         val out = ArrayList<RemoteMedia>(c.count)
+        var rawCount = 0
         while (c.moveToNext()) {
+            rawCount++
+            val bucket = mediaBucketId(
+                relativePath = if (relativeCol >= 0) c.getStringOrNull(relativeCol) else null,
+                bucketDisplayName = if (bucketCol >= 0) c.getStringOrNull(bucketCol) else null,
+            )
+            if (!settings.includesBucket(bucket)) continue
             val id = c.getLong(idCol)
             val name = c.getStringOrNull(nameCol) ?: "$id"
             val isVideo =
@@ -177,7 +204,7 @@ class MediaStoreSource(
                 ).toString(),
             )
         }
-        return out
+        return RawPage(items = out, rawCount = rawCount)
     }
 
     /**
@@ -397,4 +424,45 @@ class MediaStoreSource(
         fun Cursor.getIntOrNull(i: Int): Int? =
             if (isNull(i)) null else getInt(i).takeIf { it > 0 }
     }
+}
+
+/**
+ * The bucket id stored in `LocalSourceConfig.includeBuckets` for one
+ * MediaStore row: its relative folder (`DCIM/Camera`, `Pictures/Screenshots`)
+ * when available, else the leaf bucket name MediaStore reports on older
+ * Android versions. Null when neither is known.
+ */
+internal fun mediaBucketId(relativePath: String?, bucketDisplayName: String?): String? =
+    relativePath?.trim().takeIf { !it.isNullOrBlank() }?.trimEnd('/')
+        ?: bucketDisplayName?.trim()?.takeIf { it.isNotBlank() }
+
+/** Every MediaStore bucket on the device with its media count, largest first. */
+internal fun listAndroidMediaBuckets(resolver: ContentResolver): List<dev.photohub.shared.platform.MediaBucketCandidate> {
+    val collection = MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL)
+    val projection = arrayOf(
+        MediaStore.MediaColumns.RELATIVE_PATH,
+        MediaStore.MediaColumns.BUCKET_DISPLAY_NAME,
+    )
+    val selection = "${MediaStore.Files.FileColumns.MEDIA_TYPE} IN (?,?)"
+    val args = arrayOf(
+        MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE.toString(),
+        MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO.toString(),
+    )
+    val counts = mutableMapOf<String, Int>()
+    runCatching {
+        resolver.query(collection, projection, selection, args, null)?.use { c ->
+            val relativeCol = c.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+            val bucketCol = c.getColumnIndex(MediaStore.MediaColumns.BUCKET_DISPLAY_NAME)
+            while (c.moveToNext()) {
+                val id = mediaBucketId(
+                    relativePath = if (relativeCol >= 0 && !c.isNull(relativeCol)) c.getString(relativeCol) else null,
+                    bucketDisplayName = if (bucketCol >= 0 && !c.isNull(bucketCol)) c.getString(bucketCol) else null,
+                ) ?: continue
+                counts[id] = (counts[id] ?: 0) + 1
+            }
+        }
+    }
+    return counts.entries
+        .map { (bucket, count) -> dev.photohub.shared.platform.MediaBucketCandidate(bucket, count) }
+        .sortedByDescending { it.mediaCount }
 }

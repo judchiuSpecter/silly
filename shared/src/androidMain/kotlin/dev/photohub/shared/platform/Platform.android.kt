@@ -228,6 +228,15 @@ actual val cacheDir: Path by lazy {
 actual fun createLocalSource(config: SourceConfig): MediaSource? =
     MediaStoreSource(config)
 
+actual fun desktopLocalFolderCandidates(): List<LocalFolderCandidate> = emptyList()
+
+actual fun androidMediaBuckets(): List<MediaBucketCandidate> =
+    dev.photohub.shared.source.listAndroidMediaBuckets(
+        AndroidPlatform.appContext.contentResolver,
+    )
+
+actual fun pickDesktopFolder(): String? = null
+
 actual fun isUnmeteredNetwork(): Boolean {
     val manager = AndroidPlatform.appContext.getSystemService(ConnectivityManager::class.java)
         ?: return false

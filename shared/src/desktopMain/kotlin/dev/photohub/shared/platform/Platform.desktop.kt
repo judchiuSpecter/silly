@@ -75,6 +75,64 @@ actual val cacheDir: Path by lazy {
 actual fun createLocalSource(config: SourceConfig): MediaSource? =
     LocalDirectorySource(config)
 
+actual fun desktopLocalFolderCandidates(): List<LocalFolderCandidate> {
+    val home = java.io.File(System.getProperty("user.home") ?: return emptyList())
+    val presets = mutableListOf<Pair<java.io.File, String>>()
+    listOf("Pictures", "Photos", "Images", "DCIM").forEach { name ->
+        presets += java.io.File(home, name) to name
+    }
+    xdgPicturesDir(home)?.let { presets += it to "Pictures (XDG)" }
+
+    val seen = mutableSetOf<String>()
+    return presets.mapNotNull { (dir, label) ->
+        if (!dir.isDirectory) return@mapNotNull null
+        val canonical = runCatching { dir.canonicalPath }.getOrElse { dir.absolutePath }
+        if (!seen.add(canonical)) return@mapNotNull null
+        LocalFolderCandidate(
+            path = canonical,
+            label = label,
+            mediaCount = countMediaFiles(dir),
+        )
+    }
+}
+
+actual fun androidMediaBuckets(): List<MediaBucketCandidate> = emptyList()
+
+actual fun pickDesktopFolder(): String? = runCatching {
+    val chooser = javax.swing.JFileChooser().apply {
+        dialogTitle = "Choose a folder to index"
+        fileSelectionMode = javax.swing.JFileChooser.DIRECTORIES_ONLY
+        isAcceptAllFileFilterUsed = false
+    }
+    if (chooser.showOpenDialog(null) == javax.swing.JFileChooser.APPROVE_OPTION) {
+        chooser.selectedFile?.absolutePath
+    } else {
+        null
+    }
+}.getOrNull()
+
+/** The XDG pictures directory (`$XDG_PICTURES_DIR`), if one is configured and exists. */
+private fun xdgPicturesDir(home: java.io.File): java.io.File? {
+    val configHome = System.getenv("XDG_CONFIG_HOME")?.takeIf { it.isNotBlank() }
+        ?: java.io.File(home, ".config").absolutePath
+    val dirsFile = java.io.File(configHome, "user-dirs.dirs")
+    if (!dirsFile.isFile) return null
+    val line = runCatching { dirsFile.readLines() }.getOrNull()
+        ?.firstOrNull { it.trim().startsWith("XDG_PICTURES_DIR=") }
+        ?: return null
+    val raw = line.substringAfter('=').trim().removeSurrounding("\"")
+    val expanded = raw.replace("\$HOME", home.absolutePath)
+    val dir = java.io.File(expanded)
+    return dir.takeIf { it.isDirectory }
+}
+
+private fun countMediaFiles(dir: java.io.File): Int =
+    runCatching {
+        dir.walkTopDown()
+            .filter { it.isFile && dev.photohub.shared.source.MediaTypes.isSupported(it.name) }
+            .count()
+    }.getOrElse { 0 }
+
 actual fun isUnmeteredNetwork(): Boolean = true
 
 actual class BackgroundScheduler : KoinComponent {

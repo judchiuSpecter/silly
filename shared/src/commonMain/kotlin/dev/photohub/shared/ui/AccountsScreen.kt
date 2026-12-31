@@ -18,6 +18,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -46,9 +47,17 @@ import dev.photohub.shared.data.AccountsController.LinkState
 import dev.photohub.shared.data.AccountsController.SourceAccount
 import dev.photohub.shared.data.ArchiveController
 import dev.photohub.shared.data.ThemeMode
+import dev.photohub.shared.model.LocalSourceConfig
 import dev.photohub.shared.model.SourceType
+import dev.photohub.shared.platform.MediaBucketCandidate
+import dev.photohub.shared.platform.LocalFolderCandidate
+import dev.photohub.shared.platform.androidMediaBuckets
+import dev.photohub.shared.platform.desktopLocalFolderCandidates
+import dev.photohub.shared.platform.pickDesktopFolder
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.time.Clock
 
 /**
@@ -120,6 +129,23 @@ fun AccountsScreen(
             syncTarget = state.sources.firstOrNull { it.isUploadTarget }?.displayName,
         )
 
+        // One-shot post-connect prompt: shown only right after a Drive/MEGA
+        // link while no upload target exists. "Use" is the explicit tap that
+        // sets the target; nothing here ever sets it automatically.
+        state.syncPromptSourceId?.let { promptId ->
+            state.sources.firstOrNull { it.id == promptId }?.let { promptSource ->
+                if (!promptSource.isUploadTarget || state.syncPromptChosen) {
+                    SyncPromptCard(
+                        displayName = promptSource.displayName,
+                        chosen = state.syncPromptChosen,
+                        onUse = { controller.acceptSyncPrompt() },
+                        onNotNow = { controller.dismissSyncPrompt() },
+                        onSyncNow = { controller.syncNowFromPrompt() },
+                    )
+                }
+            }
+        }
+
         if (!state.oauthConfigured) {
             SetupNeededCard(state.setupPath)
         }
@@ -133,13 +159,16 @@ fun AccountsScreen(
                     when (source.type) {
                         SourceType.MEGA -> {
                             megaTargetId = source.id
-                            megaInitialEmail = source.displayName
-                                .removePrefix("MEGA (").removeSuffix(")")
+                            // Prefill from the stored config, not by parsing
+                            // the display name back apart.
+                            megaInitialEmail = source.accountEmail.orEmpty()
                         }
                         SourceType.NAS_ARCHIVE -> nasTargetId = source.id
                         else -> scope.launch { controller.linkDrive(source.id) }
                     }
                 },
+                onLocalRootsChange = controller::setLocalRoots,
+                onToggleLocalBucket = controller::toggleLocalBucket,
                 onUnlink = { scope.launch { controller.unlinkSource(source.id) } },
                 onReconnect = { scope.launch { controller.reconnectSource(source.id) } },
                 onSetTarget = { controller.setUploadTarget(source.id) },
@@ -216,38 +245,48 @@ fun AccountsScreen(
     }
 
     if (megaTargetId != null || showMegaDialogForNew) {
+        val targetAccount = state.sources.firstOrNull { it.id == megaTargetId }
         LinkMegaDialog(
             initialEmail = megaInitialEmail,
-            busy = state.sources.any {
-                it.id == megaTargetId && it.state == LinkState.LINKING
-            },
+            initialNeedsMfa = targetAccount?.megaNeedsMfa == true ||
+                state.linkFailure?.needsMfa == true,
+            initialError = state.linkFailure
+                ?.takeIf { it.type == SourceType.MEGA }?.message,
+            busy = megaTargetId != null && state.linkingId == megaTargetId,
             onDismiss = {
                 showMegaDialogForNew = false
                 megaTargetId = null
+                controller.clearLinkFailure()
             },
+            // The dialog owns closing: it stays open (fields intact) until
+            // this returns success, and shows the failure inline otherwise.
             onSubmit = { email, password, mfa ->
-                val target = megaTargetId
-                showMegaDialogForNew = false
-                megaTargetId = null
-                scope.launch { controller.linkMega(email, password, mfa, target) }
+                controller.linkMega(email, password, mfa, megaTargetId)
             },
         )
     }
 
     if (nasTargetId != null || showNasDialog) {
+        val targetAccount = state.sources.firstOrNull { it.id == nasTargetId }
         LinkNasDialog(
-            busy = state.sources.any {
-                it.id == nasTargetId && it.state == LinkState.LINKING
-            },
+            initialHost = targetAccount?.nasHost.orEmpty(),
+            initialUsername = targetAccount?.nasUsername.orEmpty(),
+            initialRemotePath = targetAccount?.nasRemotePath ?: "/share/Photos",
+            initialPort = targetAccount?.nasPort ?: 22,
+            initialError = state.linkFailure
+                ?.takeIf { it.type == SourceType.NAS_ARCHIVE }?.message,
+            busy = nasTargetId != null && state.linkingId == nasTargetId,
             onDismiss = {
                 showNasDialog = false
                 nasTargetId = null
+                controller.clearLinkFailure()
             },
-            onSubmit = { host, username, password, remotePath ->
-                val target = nasTargetId
-                showNasDialog = false
-                nasTargetId = null
-                scope.launch { controller.linkNas(host, username, password, remotePath, sourceId = target) }
+            onSubmit = { host, username, password, remotePath, port ->
+                controller.linkNas(
+                    host, username, password, remotePath,
+                    port = port,
+                    sourceId = nasTargetId,
+                )
             },
         )
     }
@@ -268,6 +307,8 @@ private fun SourceCard(
     onUploadNow: () -> Unit,
     onRetry: () -> Unit,
     onDelete: () -> Unit,
+    onLocalRootsChange: (List<String>) -> Unit = {},
+    onToggleLocalBucket: (String, List<String>) -> Unit = { _, _ -> },
 ) {
     // A disconnected source has no live items to hide, so the toggle is inert
     // until it is connected again (the device source is always live).
@@ -336,10 +377,10 @@ private fun SourceCard(
 
             when {
                 account.type == SourceType.LOCAL -> {
-                    Text(
-                        "Indexed automatically from this device. " +
-                            "You can disable it only by revoking Silly's photo permission.",
-                        style = MaterialTheme.typography.bodyMedium,
+                    LocalSourceControls(
+                        account = account,
+                        onRootsChange = onLocalRootsChange,
+                        onToggleBucket = onToggleLocalBucket,
                     )
                 }
 
@@ -542,6 +583,169 @@ private fun SourceCard(
                 TextButton(onClick = { confirmDelete = false }) { Text("Cancel") }
             },
         )
+    }
+}
+
+/**
+ * One-shot prompt offered right after linking Drive/MEGA while no upload
+ * target exists. After "Use" it turns into the "Sync now" offer; "Not now"
+ * (or "Done") dismisses it for good.
+ */
+@Composable
+private fun SyncPromptCard(
+    displayName: String,
+    chosen: Boolean,
+    onUse: () -> Unit,
+    onNotNow: () -> Unit,
+    onSyncNow: () -> Unit,
+) {
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Use for Local Photo Sync?", style = MaterialTheme.typography.titleMedium)
+            Text(
+                if (chosen) {
+                    "$displayName will now receive new photos from this device."
+                } else {
+                    "$displayName is connected, and no upload target is set yet. " +
+                        "New photos from this device can be copied there automatically."
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (chosen) {
+                    Button(onClick = onSyncNow) { Text("Sync now") }
+                    TextButton(onClick = onNotNow) { Text("Done") }
+                } else {
+                    Button(onClick = onUse) { Text("Use") }
+                    OutlinedButton(onClick = onNotNow) { Text("Not now") }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Folder/bucket controls for the LOCAL source. Desktop offers detected
+ * preset folders plus a folder picker; Android offers the MediaStore
+ * buckets present on the device (empty selection means all of them).
+ */
+@Composable
+private fun LocalSourceControls(
+    account: SourceAccount,
+    onRootsChange: (List<String>) -> Unit,
+    onToggleBucket: (String, List<String>) -> Unit,
+) {
+    val config = account.localConfig ?: LocalSourceConfig()
+    var candidates by remember { mutableStateOf<List<LocalFolderCandidate>>(emptyList()) }
+    var buckets by remember { mutableStateOf<List<MediaBucketCandidate>>(emptyList()) }
+    var loaded by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        // Folder walks and the MediaStore grouping are disk work; keep them
+        // off the composition thread.
+        val foundCandidates = withContext(Dispatchers.Default) { desktopLocalFolderCandidates() }
+        val foundBuckets = withContext(Dispatchers.Default) { androidMediaBuckets() }
+        candidates = foundCandidates
+        buckets = foundBuckets
+        loaded = true
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(
+            "Indexed automatically from this device. " +
+                "You can disable it only by revoking Silly's photo permission.",
+            style = MaterialTheme.typography.bodyMedium,
+        )
+
+        if (candidates.isNotEmpty()) {
+            Text("Folders to index", style = MaterialTheme.typography.labelLarge)
+            for (candidate in candidates) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(
+                        checked = candidate.path in config.roots,
+                        onCheckedChange = { checked ->
+                            onRootsChange(
+                                if (checked) config.roots + candidate.path
+                                else config.roots - candidate.path,
+                            )
+                        },
+                    )
+                    Column {
+                        Text(candidate.label, style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            "${candidate.path} · ${candidate.mediaCount} media files",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+        }
+
+        // Roots chosen some other way (the picker, or an older build).
+        val extraRoots = config.roots.filter { root -> candidates.none { it.path == root } }
+        for (root in extraRoots) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(
+                    checked = true,
+                    onCheckedChange = { onRootsChange(config.roots - root) },
+                )
+                Text(
+                    root,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = { onRootsChange(config.roots - root) }) { Text("Remove") }
+            }
+        }
+
+        if (buckets.isEmpty() && loaded) {
+            // Desktop (or a device with no indexed media yet): folder picker.
+            OutlinedButton(
+                onClick = {
+                    pickDesktopFolder()?.let { picked ->
+                        if (picked !in config.roots) onRootsChange(config.roots + picked)
+                    }
+                },
+            ) {
+                Text("Choose folder…")
+            }
+            if (candidates.isNotEmpty() && config.roots.isEmpty()) {
+                Text(
+                    "No folder chosen yet — the default Pictures folder is used.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+
+        if (buckets.isNotEmpty()) {
+            Text("Folders on this device", style = MaterialTheme.typography.labelLarge)
+            Text(
+                if (config.includeBuckets.isEmpty()) {
+                    "All folders are included."
+                } else {
+                    "${config.includeBuckets.size} of ${buckets.size} folders included."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            for (bucket in buckets) {
+                val checked = config.includeBuckets.isEmpty() || bucket.bucket in config.includeBuckets
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(
+                        checked = checked,
+                        onCheckedChange = {
+                            onToggleBucket(bucket.bucket, buckets.map { it.bucket })
+                        },
+                    )
+                    Text(
+                        "${bucket.bucket} (${bucket.mediaCount})",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -783,7 +987,10 @@ private fun TargetsCard(syncTarget: String?) {
     }
 }
 
-/** The "+" picker. Providers with no implementation yet are shown but disabled. */
+/**
+ * The "+" picker. Unimplemented providers (OneDrive, Takeout) are hidden
+ * entirely rather than shown as dead rows.
+ */
 @Composable
 private fun AddSourceDialog(
     onDismiss: () -> Unit,
@@ -800,6 +1007,8 @@ private fun AddSourceDialog(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 for (type in SourceType.entries) {
+                    // Not implemented yet: don't offer rows that go nowhere.
+                    if (type == SourceType.ONEDRIVE || type == SourceType.TAKEOUT) continue
                     val (label, detail, enabled, onClick) = when (type) {
                         SourceType.LOCAL -> SourceChoice(
                             "This device",
@@ -863,20 +1072,34 @@ private fun AddSourceDialog(
     )
 }
 
-/** Credentials for one MEGA instance. The password lives only in Compose state. */
+/**
+ * Credentials for one MEGA instance. The password lives only in Compose state.
+ *
+ * Stays open on failure with every field preserved and the reason shown
+ * inline; [onSubmit] returns success only then does the dialog dismiss. The
+ * 2FA field is collapsed until the account is known to need one (a previous
+ * successful link said so, or an attempt just failed).
+ */
 @Composable
 private fun LinkMegaDialog(
     initialEmail: String,
+    initialNeedsMfa: Boolean = false,
+    initialError: String? = null,
     busy: Boolean,
     onDismiss: () -> Unit,
-    onSubmit: (String, String, String?) -> Unit,
+    onSubmit: suspend (String, String, String?) -> Result<String>,
 ) {
     var email by remember(initialEmail) { mutableStateOf(initialEmail) }
     var password by remember { mutableStateOf("") }
     var mfa by remember { mutableStateOf("") }
+    var showMfa by remember(initialNeedsMfa) { mutableStateOf(initialNeedsMfa) }
+    var submitting by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf(initialError) }
+    val scope = rememberCoroutineScope()
+    val effectiveBusy = busy || submitting
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!effectiveBusy) onDismiss() },
         title = { Text("Connect MEGA") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -890,8 +1113,10 @@ private fun LinkMegaDialog(
                     onValueChange = { email = it },
                     label = { Text("Email") },
                     singleLine = true,
-                    enabled = !busy,
-                    keyboardOptions = plainTextKeyboardOptions(),
+                    enabled = !effectiveBusy,
+                    // The email keyboard also surfaces the account address
+                    // for autofill on Android.
+                    keyboardOptions = emailKeyboardOptions(),
                     modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedTextField(
@@ -899,7 +1124,7 @@ private fun LinkMegaDialog(
                     onValueChange = { password = it },
                     label = { Text("Password") },
                     singleLine = true,
-                    enabled = !busy,
+                    enabled = !effectiveBusy,
                     // PasswordVisualTransformation masks the text and marks it
                     // as a password for accessibility/autofill. The keyboard
                     // type plus plainTextKeyboardOptions keeps suggestions and
@@ -908,52 +1133,106 @@ private fun LinkMegaDialog(
                     visualTransformation = PasswordVisualTransformation(),
                     modifier = Modifier.fillMaxWidth(),
                 )
-                OutlinedTextField(
-                    value = mfa,
-                    onValueChange = { mfa = it },
-                    label = { Text("2FA code (if enabled)") },
-                    singleLine = true,
-                    enabled = !busy,
-                    keyboardOptions = plainTextKeyboardOptions(),
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                if (showMfa) {
+                    OutlinedTextField(
+                        value = mfa,
+                        onValueChange = { mfa = it },
+                        label = { Text("2FA code (if enabled)") },
+                        singleLine = true,
+                        enabled = !effectiveBusy,
+                        keyboardOptions = plainTextKeyboardOptions(KeyboardType.NumberPassword),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                } else {
+                    TextButton(
+                        onClick = { showMfa = true },
+                        enabled = !effectiveBusy,
+                    ) {
+                        Text("I use two-factor authentication")
+                    }
+                }
+                error?.let { message ->
+                    Text(
+                        message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
             }
         },
         confirmButton = {
             Button(
                 onClick = {
-                    onSubmit(email.trim(), password, mfa.takeIf { it.isNotBlank() })
+                    scope.launch {
+                        submitting = true
+                        error = null
+                        val result = onSubmit(
+                            email.trim(),
+                            password,
+                            mfa.takeIf { it.isNotBlank() },
+                        )
+                        submitting = false
+                        if (result.isSuccess) {
+                            onDismiss()
+                        } else {
+                            error = result.exceptionOrNull()?.message
+                                ?: "Could not connect to MEGA."
+                            // A failed attempt is exactly when the missing
+                            // 2FA code needs to become visible.
+                            showMfa = true
+                        }
+                    }
                 },
-                enabled = !busy && email.isNotBlank() && password.isNotBlank(),
+                enabled = !effectiveBusy && email.isNotBlank() && password.isNotBlank(),
             ) {
-                Text(if (busy) "Connecting…" else "Connect")
+                Text(if (effectiveBusy) "Connecting…" else "Connect")
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss, enabled = !busy) { Text("Cancel") }
+            TextButton(onClick = onDismiss, enabled = !effectiveBusy) { Text("Cancel") }
         },
     )
 }
 
-/** Connection details for one NAS instance over SFTP. The password lives only in Compose state. */
+/**
+ * Connection details for one NAS instance over SFTP. The password lives only
+ * in Compose state. Like the MEGA dialog, it stays open on failure with the
+ * entered details preserved and the reason shown inline.
+ */
 @Composable
 private fun LinkNasDialog(
+    initialHost: String = "",
+    initialUsername: String = "",
+    initialRemotePath: String = "/share/Photos",
+    initialPort: Int = 22,
+    initialError: String? = null,
     busy: Boolean,
     onDismiss: () -> Unit,
-    onSubmit: (host: String, username: String, password: String, remotePath: String) -> Unit,
+    onSubmit: suspend (
+        host: String,
+        username: String,
+        password: String,
+        remotePath: String,
+        port: Int,
+    ) -> Result<String>,
 ) {
-    var host by remember { mutableStateOf("") }
-    var username by remember { mutableStateOf("") }
+    var host by remember(initialHost) { mutableStateOf(initialHost) }
+    var username by remember(initialUsername) { mutableStateOf(initialUsername) }
     var password by remember { mutableStateOf("") }
-    var remotePath by remember { mutableStateOf("/share/Photos") }
+    var remotePath by remember(initialRemotePath) { mutableStateOf(initialRemotePath) }
+    var port by remember(initialPort) { mutableStateOf(initialPort.toString()) }
+    var submitting by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf(initialError) }
+    val scope = rememberCoroutineScope()
+    val effectiveBusy = busy || submitting
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!effectiveBusy) onDismiss() },
         title = { Text("Connect NAS") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    "Connects over SFTP (port 22). Queries are read-only; Silly writes " +
+                    "Connects over SFTP. Queries are read-only; Silly writes " +
                         "or deletes here only if you choose it for a move.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -963,25 +1242,36 @@ private fun LinkNasDialog(
                     onValueChange = { host = it },
                     label = { Text("Host or IP") },
                     singleLine = true,
-                    enabled = !busy,
+                    enabled = !effectiveBusy,
                     keyboardOptions = plainTextKeyboardOptions(),
                     modifier = Modifier.fillMaxWidth(),
                 )
-                OutlinedTextField(
-                    value = username,
-                    onValueChange = { username = it },
-                    label = { Text("Username") },
-                    singleLine = true,
-                    enabled = !busy,
-                    keyboardOptions = plainTextKeyboardOptions(),
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = username,
+                        onValueChange = { username = it },
+                        label = { Text("Username") },
+                        singleLine = true,
+                        enabled = !effectiveBusy,
+                        keyboardOptions = plainTextKeyboardOptions(),
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedTextField(
+                        value = port,
+                        onValueChange = { port = it.filter { c -> c.isDigit() } },
+                        label = { Text("Port") },
+                        singleLine = true,
+                        enabled = !effectiveBusy,
+                        keyboardOptions = plainTextKeyboardOptions(KeyboardType.Number),
+                        modifier = Modifier.weight(0.45f),
+                    )
+                }
                 OutlinedTextField(
                     value = password,
                     onValueChange = { password = it },
                     label = { Text("Password") },
                     singleLine = true,
-                    enabled = !busy,
+                    enabled = !effectiveBusy,
                     // PasswordVisualTransformation masks the text and marks it
                     // as a password for accessibility/autofill. The keyboard
                     // type plus plainTextKeyboardOptions keeps suggestions and
@@ -995,25 +1285,49 @@ private fun LinkNasDialog(
                     onValueChange = { remotePath = it },
                     label = { Text("Folder to index") },
                     singleLine = true,
-                    enabled = !busy,
+                    enabled = !effectiveBusy,
                     keyboardOptions = plainTextKeyboardOptions(),
                     modifier = Modifier.fillMaxWidth(),
                 )
+                error?.let { message ->
+                    Text(
+                        message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
             }
         },
         confirmButton = {
             Button(
                 onClick = {
-                    onSubmit(host.trim(), username.trim(), password, remotePath.trim())
+                    scope.launch {
+                        submitting = true
+                        error = null
+                        val result = onSubmit(
+                            host.trim(),
+                            username.trim(),
+                            password,
+                            remotePath.trim(),
+                            port.toIntOrNull() ?: 22,
+                        )
+                        submitting = false
+                        if (result.isSuccess) {
+                            onDismiss()
+                        } else {
+                            error = result.exceptionOrNull()?.message
+                                ?: "Could not connect to the NAS."
+                        }
+                    }
                 },
-                enabled = !busy && host.isNotBlank() && username.isNotBlank() &&
+                enabled = !effectiveBusy && host.isNotBlank() && username.isNotBlank() &&
                     password.isNotBlank() && remotePath.isNotBlank(),
             ) {
-                Text(if (busy) "Connecting…" else "Connect")
+                Text(if (effectiveBusy) "Connecting…" else "Connect")
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss, enabled = !busy) { Text("Cancel") }
+            TextButton(onClick = onDismiss, enabled = !effectiveBusy) { Text("Cancel") }
         },
     )
 }

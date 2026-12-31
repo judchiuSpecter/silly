@@ -18,3 +18,11 @@ internal fun plainTextKeyboardOptions(
     autoCorrectEnabled = false,
     capitalization = KeyboardCapitalization.None,
 )
+
+/**
+ * Email fields use the email keyboard (which also exposes the platform's
+ * account autofill suggestions for the address) while keeping the same
+ * no-autocorrect guarantee as every other identifier field.
+ */
+internal fun emailKeyboardOptions(): KeyboardOptions =
+    plainTextKeyboardOptions(KeyboardType.Email)
