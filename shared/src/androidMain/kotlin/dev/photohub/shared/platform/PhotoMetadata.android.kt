@@ -32,7 +32,11 @@ actual suspend fun readPhotoMetadata(ref: String, mimeType: String): PhotoMetada
                 focalLength = number("FocalLength"),
                 latitude = latLong?.getOrNull(0),
                 longitude = latLong?.getOrNull(1),
-                originalDate = text("DateTime"),
+                // DateTimeOriginal (when the shutter fired) over the plain
+                // DateTime attribute (when the file was last modified, which
+                // keeps getting touched by syncs/edits and is usually blank
+                // anyway) — see PhotoMetadata.desktop.kt for why this matters.
+                originalDate = text("DateTimeOriginal") ?: text("DateTime"),
                 software = text("Software"),
                 orientation = text("Orientation")?.toIntOrNull(),
             )
