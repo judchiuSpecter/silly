@@ -1,6 +1,7 @@
 package dev.photohub.shared.platform
 
 import io.ktor.client.HttpClient
+import io.ktor.client.engine.HttpClientEngine
 import io.ktor.client.engine.java.Java
 import io.ktor.client.engine.okhttp.OkHttp
 import io.ktor.client.plugins.HttpTimeout
@@ -24,6 +25,11 @@ actual fun createHttpClient(): HttpClient = HttpClient(Java) {
         socketTimeoutMillis = 60_000
     }
 }
+
+// Desktop has not shown the DNS resolution gap Android's OkHttp engine
+// occasionally hits (see Http.android.kt's FallbackDns) — the stock Java
+// engine's own resolver is used as-is.
+actual fun createHttpEngine(): HttpClientEngine = Java.create()
 
 actual fun createNasHttpClient(): HttpClient {
     // QTS ships a self-signed certificate by default. The user opted into this

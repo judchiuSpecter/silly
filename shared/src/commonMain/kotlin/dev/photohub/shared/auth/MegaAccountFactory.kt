@@ -4,11 +4,26 @@ import dev.carlsen.mega.Mega
 import dev.photohub.shared.data.UploadTarget
 import dev.photohub.shared.model.SourceConfig
 import dev.photohub.shared.model.StorageQuota
+import dev.photohub.shared.platform.createHttpEngine
 import dev.photohub.shared.source.MediaSource
 import dev.photohub.shared.source.mega.MegaSource
 import dev.photohub.shared.source.mega.MegaUploadTarget
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+
+/**
+ * Builds a fresh [Mega] instance using the app's platform HTTP engine
+ * instead of [Mega]'s own bare default.
+ *
+ * [Mega]'s default engine is whatever ktor-client-* engine happens to be on
+ * the classpath with zero platform tuning, so on Android it never picked up
+ * the OkHttp engine's DNS-over-HTTPS fallback (Http.android.kt) added for the
+ * observed `UnknownHostException` on `g.api.mega.co.nz` — that engine only
+ * applied to this app's own Drive/NAS traffic via [createHttpClient], never
+ * to MEGA's. Passing [createHttpEngine] here fixes that while leaving
+ * [Mega]'s own plugin stack (UserAgent, Logging, ContentNegotiation) intact.
+ */
+private fun newMega(): Mega = Mega(engine = createHttpEngine())
 
 /**
  * Builds and caches one MEGA client graph per source id.
@@ -44,7 +59,7 @@ class MegaAccountFactory(
         require(login.isNotBlank()) { "Enter your MEGA email address." }
         require(password.isNotBlank()) { "Enter your MEGA password." }
 
-        val mega = Mega()
+        val mega = newMega()
         mega.login(login, password, mfa?.takeIf { it.isNotBlank() })
         val session = mega.dumpSession()
             ?: error("MEGA did not return a session; try connecting again.")
@@ -85,7 +100,7 @@ class MegaAccountFactory(
         val store = sessions(sourceId)
         val session = store.load()
             ?: error("MEGA source $sourceId is not connected. Reconnect it in Sources.")
-        val mega = Mega()
+        val mega = newMega()
         mega.fastLogin(session)
         return Account(sourceId, mega, store)
     }

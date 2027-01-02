@@ -1,7 +1,9 @@
 package dev.photohub.shared.platform
 
 import io.ktor.client.HttpClient
+import io.ktor.client.engine.HttpClientEngine
 import io.ktor.client.engine.okhttp.OkHttp
+import io.ktor.client.engine.okhttp.OkHttpConfig
 import io.ktor.client.plugins.HttpTimeout
 import java.net.InetAddress
 import java.net.UnknownHostException
@@ -61,6 +63,26 @@ private class FallbackDns(private val bootstrap: OkHttpClient) : Dns {
         }
 }
 
+/** Shared OkHttp engine tuning, including the DNS fallback, for both [createHttpClient] and [createHttpEngine]. */
+private val engineConfig: OkHttpConfig.() -> Unit = {
+    config {
+        // Mobile networks drop connections constantly; letting OkHttp retry
+        // a connection-level failure avoids surfacing noise as upload errors.
+        retryOnConnectionFailure(true)
+        connectTimeout(5, TimeUnit.SECONDS)
+        readTimeout(60, TimeUnit.SECONDS)
+        writeTimeout(60, TimeUnit.SECONDS)
+        dns(
+            FallbackDns(
+                OkHttpClient.Builder()
+                    .connectTimeout(5, TimeUnit.SECONDS)
+                    .readTimeout(5, TimeUnit.SECONDS)
+                    .build(),
+            ),
+        )
+    }
+}
+
 actual fun createHttpClient(): HttpClient = HttpClient(OkHttp) {
     // DriveApi classifies statuses into retryable vs permanent, so responses
     // must reach it rather than being turned into exceptions here.
@@ -74,25 +96,10 @@ actual fun createHttpClient(): HttpClient = HttpClient(OkHttp) {
         socketTimeoutMillis = 60_000
     }
 
-    engine {
-        config {
-            // Mobile networks drop connections constantly; letting OkHttp retry
-            // a connection-level failure avoids surfacing noise as upload errors.
-            retryOnConnectionFailure(true)
-            connectTimeout(5, TimeUnit.SECONDS)
-            readTimeout(60, TimeUnit.SECONDS)
-            writeTimeout(60, TimeUnit.SECONDS)
-            dns(
-                FallbackDns(
-                    OkHttpClient.Builder()
-                        .connectTimeout(5, TimeUnit.SECONDS)
-                        .readTimeout(5, TimeUnit.SECONDS)
-                        .build(),
-                ),
-            )
-        }
-    }
+    engine(engineConfig)
 }
+
+actual fun createHttpEngine(): HttpClientEngine = OkHttp.create(engineConfig)
 
 actual fun createNasHttpClient(): HttpClient {
     // QTS ships a self-signed certificate by default. The user opted into this

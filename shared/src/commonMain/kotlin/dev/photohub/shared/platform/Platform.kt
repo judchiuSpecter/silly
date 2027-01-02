@@ -207,6 +207,15 @@ expect fun createHttpClient(): io.ktor.client.HttpClient
 expect fun createNasHttpClient(): io.ktor.client.HttpClient
 
 /**
+ * A bare engine with the same platform DNS/connection tuning as
+ * [createHttpClient] (notably Android's DNS-over-HTTPS fallback), for a
+ * caller that builds its own [io.ktor.client.HttpClient] with its own plugin
+ * stack instead of using one wholesale — see [dev.carlsen.mega.Mega]'s
+ * `engine` constructor parameter.
+ */
+expect fun createHttpEngine(): io.ktor.client.engine.HttpClientEngine
+
+/**
  * Cryptographically secure random bytes, for PKCE verifiers and OAuth state.
  * Must not be a seeded/predictable generator.
  */

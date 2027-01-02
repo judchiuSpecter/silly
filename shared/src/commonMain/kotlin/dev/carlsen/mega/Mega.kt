@@ -45,6 +45,8 @@ import dev.whyoleg.cryptography.DelicateCryptographyApi
 import dev.whyoleg.cryptography.algorithms.AES
 import dev.whyoleg.cryptography.random.CryptographyRandom
 import io.ktor.client.HttpClient
+import io.ktor.client.HttpClientConfig
+import io.ktor.client.engine.HttpClientEngine
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.UserAgent
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
@@ -119,6 +121,15 @@ class Mega(
     // not seconds, and let callers override per platform if needed.
     val pollMinSleepTime: Duration = POLL_MIN_SLEEP,
     val pollMaxSleepTime: Duration = POLL_MAX_SLEEP,
+    // The default httpClient below builds a plain HttpClient with no engine
+    // block, which picks up whatever ktor-client-* engine happens to be on
+    // the classpath with zero platform tuning — notably missing the
+    // Android OkHttp engine's DNS-over-HTTPS fallback (see Http.android.kt)
+    // for the observed UnknownHostException on g.api.mega.co.nz. Passing an
+    // engine here makes Mega use the app's own platform createHttpClient()
+    // engine instead, while keeping this class's own plugin stack
+    // (UserAgent, Logging, ContentNegotiation) below intact.
+    engine: HttpClientEngine? = null,
 ) {
     init {
         // MEGA's event long-poll "wait" host (w.api.mega.co.nz, used by
@@ -154,7 +165,7 @@ class Mega(
     private val fileSystem: MegaFS = MegaFS()
 
     // HTTP Client
-    internal var httpClient: HttpClient = HttpClient {
+    private val httpClientConfig: HttpClientConfig<*>.() -> Unit = {
         expectSuccess = false
         install(UserAgent) {
             agent = userAgent
@@ -190,6 +201,15 @@ class Mega(
                 ignoreUnknownKeys = true
             })
         }
+    }
+
+    // [engine], when supplied, carries the app's own platform tuning (see the
+    // constructor doc above) while this class's plugin stack above still
+    // applies on top of it either way.
+    internal var httpClient: HttpClient = if (engine != null) {
+        HttpClient(engine, httpClientConfig)
+    } else {
+        HttpClient(httpClientConfig)
     }
 
     // Serialize the API requests
