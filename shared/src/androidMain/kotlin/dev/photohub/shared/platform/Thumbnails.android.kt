@@ -281,9 +281,14 @@ private fun decodeSubsampled(sourceRef: String, maxEdge: Int): Bitmap? = runCatc
 
     fun open() = if (uri != null) resolver.openInputStream(uri) else File(sourceRef).inputStream()
 
+    // BitmapFactory.decodeStream always returns null when inJustDecodeBounds is
+    // set — the bounds are written into `bounds`, not the return value — so
+    // whether the stream opened has to be checked on its own instead of using
+    // decodeStream's result as a stand-in for "the stream opened fine".
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    open()?.use { BitmapFactory.decodeStream(it, null, bounds) } ?: return null
-    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+    val opened = open() ?: return@runCatching null
+    opened.use { BitmapFactory.decodeStream(it, null, bounds) }
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
 
     var sample = 1
     while (minOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxEdge) sample *= 2
