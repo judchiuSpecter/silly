@@ -105,6 +105,8 @@ class AccountsController(
         val megaNeedsMfa: Boolean = false,
         /** Decoded local-source config (roots / buckets), for LOCAL sources. */
         val localConfig: LocalSourceConfig? = null,
+        /** Epoch millis of the last successful sync, or null if it has never synced. */
+        val lastSyncedAt: Long? = null,
     )
 
     /**
@@ -871,6 +873,7 @@ class AccountsController(
                 nasPort = nasConfig?.port ?: 22,
                 megaNeedsMfa = megaConfig?.needsMfa == true,
                 localConfig = localConfig,
+                lastSyncedAt = source.lastSyncedAt,
             )
         }.toMutableList()
 

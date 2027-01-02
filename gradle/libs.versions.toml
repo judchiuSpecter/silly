@@ -45,6 +45,9 @@ metadata-extractor = "2.20.0"
 # system install (no VLC dependency).
 androidx-media3 = "1.11.1"
 javafx = "21.0.7"
+# OkHttp version used directly (not just via ktor-client-okhttp) for the
+# Android DNS-over-HTTPS fallback Dns in Http.android.kt.
+okhttp = "5.5.1"
 
 [libraries]
 # Kotlinx
@@ -97,6 +100,8 @@ bignum = { module = "com.ionspin.kotlin:bignum", version.ref = "bignum" }
 cryptography-core = { module = "dev.whyoleg.cryptography:cryptography-core", version.ref = "cryptography" }
 cryptography-provider-jdk = { module = "dev.whyoleg.cryptography:cryptography-provider-jdk", version.ref = "cryptography" }
 stately-concurrency = { module = "co.touchlab:stately-concurrency", version.ref = "stately" }
+
+okhttp-dnsoverhttps = { module = "com.squareup.okhttp3:okhttp-dnsoverhttps", version.ref = "okhttp" }
 
 # HEIC/HEIF thumbnails (M7), pure Java, no native deps so both JVM targets
 # share one decode path.

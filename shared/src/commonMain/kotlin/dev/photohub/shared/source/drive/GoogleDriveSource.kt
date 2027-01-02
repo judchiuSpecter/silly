@@ -78,7 +78,9 @@ class GoogleDriveSource(
         )
     }
 
-    override suspend fun fetchThumbnail(item: RemoteMedia, target: Path): Result<Path> =
+    // Drive always resolves via its thumbnailLink URL — never a full-original
+    // download — so residentOnly has nothing to change here.
+    override suspend fun fetchThumbnail(item: RemoteMedia, target: Path, residentOnly: Boolean): Result<Path> =
         runCatching {
             val link = item.thumbnailUrl
                 ?: error("Drive item ${item.remoteId} has no thumbnail link")

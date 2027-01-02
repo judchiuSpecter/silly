@@ -101,7 +101,7 @@ class LocalDirectorySource(
      * thumbnail and original both resolve to the original path. The UI reads
      * pixels straight off disk.
      */
-    override suspend fun fetchThumbnail(item: RemoteMedia, target: Path): Result<Path> =
+    override suspend fun fetchThumbnail(item: RemoteMedia, target: Path, residentOnly: Boolean): Result<Path> =
         Result.success(item.remoteId.toPath())
 
     override suspend fun downloadOriginal(

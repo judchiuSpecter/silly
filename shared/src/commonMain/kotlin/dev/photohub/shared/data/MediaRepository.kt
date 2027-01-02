@@ -284,6 +284,7 @@ class MediaRepository(private val db: PhotoHubDatabase) {
             configJson = resolvedConfig,
             isMoveTarget = existing?.isArchiveTarget == 1L,
             showInTimeline = existing?.isVisible == 1L,
+            lastSyncedAt = existing?.lastSyncedAt,
         )
     }
 
@@ -324,5 +325,6 @@ class MediaRepository(private val db: PhotoHubDatabase) {
         lastSyncError = lastSyncError,
         isMoveTarget = isArchiveTarget == 1L,
         showInTimeline = isVisible == 1L,
+        lastSyncedAt = lastSyncedAt,
     )
 }

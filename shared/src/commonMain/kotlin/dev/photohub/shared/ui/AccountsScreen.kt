@@ -84,6 +84,8 @@ fun AccountsScreen(
     onMaxUploadsPerHourChange: (Int) -> Unit = {},
     onRetrySource: (String) -> Unit,
     onOpenTrash: () -> Unit = {},
+    /** The source currently being synced by [dev.photohub.shared.data.TimelineController], if any. */
+    syncingSourceId: String? = null,
     modifier: Modifier = Modifier,
 ) {
     val state by controller.state.collectAsState()
@@ -175,6 +177,7 @@ fun AccountsScreen(
                 account = source,
                 setupPath = state.setupPath,
                 quotaLoading = state.quotaLoading,
+                isSyncing = source.id == syncingSourceId,
                 onLink = {
                     when (source.type) {
                         SourceType.MEGA -> {
@@ -369,6 +372,7 @@ private fun SourceCard(
     account: SourceAccount,
     setupPath: String,
     quotaLoading: Boolean,
+    isSyncing: Boolean = false,
     onLink: () -> Unit,
     onUnlink: () -> Unit,
     onReconnect: () -> Unit,
@@ -412,6 +416,24 @@ private fun SourceCard(
                                 color = MaterialTheme.colorScheme.error,
                             )
                         }
+                    }
+                    // "Connected" alone left the user with no way to tell a healthy
+                    // account from one that is stuck or has never actually synced.
+                    if (isSyncing) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            CircularProgressIndicator(Modifier.size(14.dp))
+                            Text(
+                                "  Syncing…",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    } else if (account.type != SourceType.LOCAL) {
+                        Text(
+                            formatLastSynced(account.lastSyncedAt),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1640,6 +1662,20 @@ private fun ThemeMode.label(): String = when (this) {
     ThemeMode.SYSTEM -> "System"
     ThemeMode.LIGHT -> "Light"
     ThemeMode.DARK -> "Dark"
+}
+
+/** Relative "last synced" label for a source card; never synced reads plainly as such. */
+private fun formatLastSynced(epochMs: Long?): String {
+    if (epochMs == null) return "Never synced"
+    val now = Clock.System.now().toEpochMilliseconds()
+    val deltaMs = (now - epochMs).coerceAtLeast(0L)
+    val minutes = deltaMs / 60_000L
+    return when {
+        minutes < 1 -> "Synced just now"
+        minutes < 60 -> "Synced ${minutes}m ago"
+        minutes < 24 * 60 -> "Synced ${minutes / 60}h ago"
+        else -> "Synced ${minutes / (24 * 60)}d ago"
+    }
 }
 
 /** Human-readable sizes for quotas, selections, and the info panel. */

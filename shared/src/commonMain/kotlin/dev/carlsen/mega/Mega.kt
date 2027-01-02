@@ -105,6 +105,20 @@ class Mega(
     val megaLogger: MegaLogger = MegaLogger(),
     val userAgent: String = "kmp-mega",
     val maxConcurrentChunks: Int = 4,
+    // Backoff for the long-lived pollEvents() event loop only — deliberately
+    // separate from minSleepTime/maxSleepTime below, which apiRequest(),
+    // Download and Upload use for their own short-lived retry loops (the
+    // desktop HEIC/date backfill depends on those staying fast). pollEvents
+    // runs for the lifetime of the session and, on a persistent failure such
+    // as Android's occasional DNS resolution gap for g.api.mega.co.nz, the
+    // old 10ms/5s doubling settled into a steady-state retry every 5s
+    // forever — hundreds of requests per session, starving the shared
+    // httpClient/apiMu enough to stall unrelated calls (thumbnails, the
+    // repair loop) on the same Mega instance. A session-loop failing this
+    // long is not "retry fast", it's "come back later": default to minutes,
+    // not seconds, and let callers override per platform if needed.
+    val pollMinSleepTime: Duration = POLL_MIN_SLEEP,
+    val pollMaxSleepTime: Duration = POLL_MAX_SLEEP,
 ) {
     init {
         // MEGA's event long-poll "wait" host (w.api.mega.co.nz, used by
@@ -193,6 +207,13 @@ class Mega(
         val CONNECT_TIMEOUT = 5.toDuration(DurationUnit.SECONDS)
         val minSleepTime = 10.toDuration(DurationUnit.MILLISECONDS) // for retries
         val maxSleepTime = 5.toDuration(DurationUnit.SECONDS) // for retries
+
+        // pollEvents()'s own backoff (see the Mega constructor doc above).
+        // Exponential in minutes, not milliseconds, so a persistent failure
+        // (DNS, offline, MEGA outage) settles into occasional check-ins
+        // instead of a steady drumbeat of failing requests.
+        val POLL_MIN_SLEEP = 1.toDuration(DurationUnit.MINUTES)
+        val POLL_MAX_SLEEP = 30.toDuration(DurationUnit.MINUTES)
 
         // MEGA's "-3"/"-4" ("try again" / rate limit) responses to the `cs`
         // API are not transient network failures: they are MEGA explicitly
@@ -1165,16 +1186,16 @@ class Mega(
 
     private suspend fun pollEvents() {
         var err: MegaException? = null
-        var sleepTime = minSleepTime // initial backoff time
+        var sleepTime = pollMinSleepTime // initial backoff time
 
         while (pollJob?.isActive == true) {
             try {
                 if (err != null) {
                     megaLogger.d("pollEvents: error from server: ${err.message}")
-                    sleepTime = (sleepTime.inWholeMilliseconds * 2).coerceAtMost(maxSleepTime.inWholeMilliseconds).milliseconds
+                    sleepTime = (sleepTime.inWholeMilliseconds * 2).coerceAtMost(pollMaxSleepTime.inWholeMilliseconds).milliseconds
                 } else {
                     // reset sleep time to minimum on success
-                    sleepTime = minSleepTime
+                    sleepTime = pollMinSleepTime
                 }
                 delay(sleepTime)
 

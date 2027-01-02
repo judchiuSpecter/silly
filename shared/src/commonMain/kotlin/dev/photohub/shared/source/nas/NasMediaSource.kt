@@ -130,7 +130,12 @@ class NasMediaSource(
             walk(root)
         }
 
-    override suspend fun fetchThumbnail(item: RemoteMedia, target: Path): Result<Path> =
+    // NAS's full-original fallback only kicks in when File Station itself has
+    // no thumbnail for the file (rare) and is already bounded by the small
+    // NAS_THUMB_BATCH cap TimelineController uses per refresh, so residentOnly
+    // is not threaded through here — unlike MEGA, there is no cheap resident
+    // attribute to prefer over it in the first place.
+    override suspend fun fetchThumbnail(item: RemoteMedia, target: Path, residentOnly: Boolean): Result<Path> =
         withContext(Dispatchers.IO) {
             runCatching {
                 withTimeout(NAS_THUMB_TIMEOUT_MS) {

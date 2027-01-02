@@ -125,10 +125,18 @@ class ThumbnailStore(private val db: PhotoHubDatabase) {
      * per-sync cap keeps a large first run from saturating the connection —
      * the next refresh picks up where this one stopped because successful rows
      * no longer appear in the query.
+     *
+     * [residentOnly] is forwarded to [MediaSource.fetchThumbnail] as-is. The
+     * normal eager/background refresh call (from `TimelineController.syncOne`)
+     * passes true so MEGA nodes with no resident `fa` attribute are simply
+     * skipped rather than each triggering a full-original download; the
+     * explicit [dev.photohub.shared.data.TimelineController.backfillThumbnails]
+     * catch-up passes false to actually render the rest.
      */
     suspend fun fetchRemote(
         source: MediaSource,
         limit: Int = REMOTE_THUMB_LIMIT,
+        residentOnly: Boolean = false,
         onProgress: (Int) -> Unit = {},
     ): Stats {
         val pending = db.mediaItemQueries
@@ -152,7 +160,7 @@ class ThumbnailStore(private val db: PhotoHubDatabase) {
                 continue
             }
 
-            val path = source.fetchThumbnail(row.toRemoteMedia(), target).getOrNull()
+            val path = source.fetchThumbnail(row.toRemoteMedia(), target, residentOnly).getOrNull()
             if (path != null) {
                 db.mediaItemQueries.setThumbCache(path.toString(), row.id)
                 generated++

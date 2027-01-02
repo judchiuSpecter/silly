@@ -46,6 +46,12 @@ class TimelineController(
         val error: String? = null,
         /** Content hashes with a copy on at least one cloud source — drives the sync badge. */
         val cloudBackedHashes: Set<String> = emptySet(),
+        /**
+         * The source currently being indexed/thumbnailed, or null when no
+         * refresh is in flight. [isRefreshing] alone cannot tell the Sources
+         * screen *which* card is stuck or slow — this does.
+         */
+        val syncingSourceId: String? = null,
     )
 
     private val _state = MutableStateFlow(State())
@@ -69,11 +75,11 @@ class TimelineController(
     fun requestRetrySource(sourceId: String) {
         if (refreshJob?.isActive == true) return
         refreshJob = backgroundScope.launch {
-            _state.value = _state.value.copy(isRefreshing = true, error = null)
+            _state.value = _state.value.copy(isRefreshing = true, error = null, syncingSourceId = sourceId)
             try {
                 retrySource(sourceId)
             } finally {
-                _state.value = _state.value.copy(isRefreshing = false)
+                _state.value = _state.value.copy(isRefreshing = false, syncingSourceId = null)
             }
         }
     }
@@ -139,6 +145,7 @@ class TimelineController(
                 // re-granted at any moment, so it must keep trying on every
                 // refresh rather than needing a manual retry like a cloud account.
                 if (!isLocal && config.lastSyncError != null) continue
+                _state.value = _state.value.copy(syncingSourceId = config.id)
                 val failure = syncOne(config, persistError = !isLocal)
                 if (isLocal) {
                     localError = failure
@@ -150,6 +157,7 @@ class TimelineController(
                 // one unreachable cloud must not hold up the rest of the grid.
                 _state.value = _state.value.copy(items = page())
             }
+            _state.value = _state.value.copy(syncingSourceId = null)
 
             thumbnails.generateMissing(
                 onProgress = { completed ->
@@ -169,7 +177,7 @@ class TimelineController(
             )
             }
         } finally {
-            _state.value = _state.value.copy(isRefreshing = false)
+            _state.value = _state.value.copy(isRefreshing = false, syncingSourceId = null)
         }
     }
 
@@ -287,7 +295,13 @@ class TimelineController(
                 } else {
                     ThumbnailStore.REMOTE_THUMB_LIMIT
                 }
-                thumbnails.fetchRemote(source, limit = limit, onProgress = { completed ->
+                // residentOnly = true: an eager/background sync must never
+                // balloon into full-original downloads for MEGA nodes with no
+                // resident `fa` thumbnail — those are left for an on-demand
+                // grid fetch (ThumbnailStore.ensureOne) or the explicit
+                // backfillThumbnails catch-up below. NasMediaSource ignores
+                // the flag; it already has no such resident shortcut to prefer.
+                thumbnails.fetchRemote(source, limit = limit, residentOnly = true, onProgress = { completed ->
                     if (completed % THUMB_REFRESH_INTERVAL == 0) {
                         _state.value = _state.value.copy(items = page())
                     }

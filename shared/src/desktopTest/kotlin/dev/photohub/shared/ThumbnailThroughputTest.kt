@@ -246,7 +246,7 @@ class ThumbnailThroughputTest {
         override suspend fun list(cursor: String?): Result<MediaPage> =
             Result.success(MediaPage(listOf(item), null))
 
-        override suspend fun fetchThumbnail(item: RemoteMedia, target: Path): Result<Path> {
+        override suspend fun fetchThumbnail(item: RemoteMedia, target: Path, residentOnly: Boolean): Result<Path> {
             fetchCalls++
             val file = File(target.toString())
             file.parentFile?.mkdirs()

@@ -64,7 +64,7 @@ class PhotoActionsControllerTest {
         override suspend fun list(cursor: String?): Result<MediaPage> =
             Result.success(MediaPage(emptyList(), null))
 
-        override suspend fun fetchThumbnail(item: RemoteMedia, target: Path): Result<Path> =
+        override suspend fun fetchThumbnail(item: RemoteMedia, target: Path, residentOnly: Boolean): Result<Path> =
             Result.failure(UnsupportedOperationException("not used"))
 
         override suspend fun downloadOriginal(

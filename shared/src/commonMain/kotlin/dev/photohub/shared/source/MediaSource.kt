@@ -31,8 +31,19 @@ interface MediaSource {
     /** List one page of media, newest first. [cursor] is null for the first page. */
     suspend fun list(cursor: String?): Result<MediaPage>
 
-    /** Download a thumbnail for [item] to [target]. */
-    suspend fun fetchThumbnail(item: RemoteMedia, target: Path): Result<Path>
+    /**
+     * Download a thumbnail for [item] to [target].
+     *
+     * [residentOnly] asks the source to use only a cheap, already-resident
+     * preview (e.g. MEGA's `fa` attribute) and fail rather than fall back to
+     * downloading the whole original. Background/eager refresh passes true so
+     * it can never balloon into a multi-gigabyte sync; an explicit,
+     * user-requested fetch (on-demand grid scroll, or the dedicated backfill
+     * action) passes false to allow the full download. Sources with no such
+     * distinction (Drive's thumbnail URL, NAS's own thumbnail endpoint)
+     * simply ignore it.
+     */
+    suspend fun fetchThumbnail(item: RemoteMedia, target: Path, residentOnly: Boolean = false): Result<Path>
 
     /** Download the full-resolution original for [item] to [target]. */
     suspend fun downloadOriginal(

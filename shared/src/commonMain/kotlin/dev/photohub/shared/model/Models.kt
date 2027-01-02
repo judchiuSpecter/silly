@@ -62,4 +62,6 @@ data class SourceConfig(
     val showInTimeline: Boolean = true,
     /** Set when the last sync attempt failed; null once it succeeds again. */
     val lastSyncError: String? = null,
+    /** Epoch millis of the last successful sync, or null if it has never synced. */
+    val lastSyncedAt: Long? = null,
 )

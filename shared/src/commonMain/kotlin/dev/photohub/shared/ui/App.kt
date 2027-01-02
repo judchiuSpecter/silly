@@ -407,6 +407,7 @@ fun App(
                                 onMaxUploadsPerHourChange = settings::setMaxUploadsPerHour,
                                 onRetrySource = { id -> controller.requestRetrySource(id) },
                                 onOpenTrash = { screen = Screen.TRASH },
+                                syncingSourceId = state.syncingSourceId,
                                 modifier = Modifier.fillMaxSize(),
                             )
                         }

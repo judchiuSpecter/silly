@@ -53,7 +53,7 @@ class ArchiveControllerTest {
         override suspend fun list(cursor: String?): Result<MediaPage> =
             Result.success(MediaPage(items, null))
 
-        override suspend fun fetchThumbnail(item: RemoteMedia, target: Path): Result<Path> =
+        override suspend fun fetchThumbnail(item: RemoteMedia, target: Path, residentOnly: Boolean): Result<Path> =
             error("not used")
 
         override suspend fun downloadOriginal(

@@ -67,6 +67,12 @@ Requirements:
 ./gradlew :android:assembleRelease          # sideload APK (needs signing config)
 ```
 
+Release (and debug, when present) builds are signed with the shared
+`judchiuSpecter/signing` key, a private GitHub repo — clone it to `~/signing`
+on each build station (`git clone https://github.com/judchiuSpecter/signing.git ~/signing`).
+See the comment at the top of `android/build.gradle.kts` for how Gradle picks
+it up, and the troubleshooting table below for what happens without it.
+
 APK output: `android/build/outputs/apk/`
 
 ### Tests

@@ -109,6 +109,12 @@ kotlin {
         androidMain.dependencies {
             implementation(libs.kotlinx.coroutines.android)
             implementation(libs.ktor.client.okhttp)
+            // DNS-over-HTTPS fallback for OkHttp (see Http.android.kt):
+            // Android's system DNS occasionally fails to resolve
+            // g.api.mega.co.nz even though the device otherwise has a
+            // working connection. DoH talks straight to Cloudflare's
+            // resolver over plain HTTPS, bypassing that failure mode.
+            implementation(libs.okhttp.dnsoverhttps)
             implementation(libs.cryptography.provider.jdk)
             implementation(libs.sqldelight.android.driver)
             implementation(libs.koin.android)

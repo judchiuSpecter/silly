@@ -211,7 +211,7 @@ class MediaStoreSource(
      * Grid thumbnails are read straight from the content URI by Coil, so there
      * is nothing to fetch here.
      */
-    override suspend fun fetchThumbnail(item: RemoteMedia, target: Path): Result<Path> =
+    override suspend fun fetchThumbnail(item: RemoteMedia, target: Path, residentOnly: Boolean): Result<Path> =
         Result.failure(
             UnsupportedOperationException("Local media is read through its content URI"),
         )

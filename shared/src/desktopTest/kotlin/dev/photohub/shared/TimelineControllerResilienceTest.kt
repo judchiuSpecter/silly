@@ -50,7 +50,7 @@ class TimelineControllerResilienceTest {
         override suspend fun list(cursor: String?): Result<MediaPage> =
             throw IllegalStateException(message)
 
-        override suspend fun fetchThumbnail(item: RemoteMedia, target: Path): Result<Path> =
+        override suspend fun fetchThumbnail(item: RemoteMedia, target: Path, residentOnly: Boolean): Result<Path> =
             error("not used")
 
         override suspend fun downloadOriginal(
@@ -69,7 +69,7 @@ class TimelineControllerResilienceTest {
             return Result.success(MediaPage(emptyList(), null))
         }
 
-        override suspend fun fetchThumbnail(item: RemoteMedia, target: Path): Result<Path> =
+        override suspend fun fetchThumbnail(item: RemoteMedia, target: Path, residentOnly: Boolean): Result<Path> =
             error("not used")
 
         override suspend fun downloadOriginal(

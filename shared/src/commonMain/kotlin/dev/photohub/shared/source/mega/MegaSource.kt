@@ -135,8 +135,16 @@ class MegaSource(
      * fail the thumbnail fetch itself), so the next read of the same node, from
      * this app or another MEGA client, can skip the full download entirely. See
      * [dev.carlsen.mega.Mega.attachThumbnail]/[dev.carlsen.mega.Mega.fetchThumbnail].
+     *
+     * [residentOnly] (see [MediaSource.fetchThumbnail]) stops right after that
+     * resident check: a background/eager pass over an account with thousands
+     * of never-thumbnailed nodes must not turn into thousands of full-original
+     * downloads. Those nodes simply stay un-thumbnailed until an explicit,
+     * user-requested fetch (on-demand grid scroll via [ThumbnailStore.ensureOne],
+     * or [dev.photohub.shared.data.TimelineController.backfillThumbnails])
+     * passes `residentOnly = false` and renders one the expensive way.
      */
-    override suspend fun fetchThumbnail(item: RemoteMedia, target: Path): Result<Path> =
+    override suspend fun fetchThumbnail(item: RemoteMedia, target: Path, residentOnly: Boolean): Result<Path> =
         runCatching {
             val node = nodeFor(item.remoteId)
             target.parent?.let { fileSystem.createDirectories(it) }
@@ -151,6 +159,10 @@ class MegaSource(
                     fileSystem.write(target) { write(resident) }
                     return@runCatching target
                 }
+            }
+
+            if (residentOnly) {
+                error("No resident thumbnail for ${item.displayName}; skipping full download")
             }
 
             // Rendering a thumbnail means downloading the whole node with this
