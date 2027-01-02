@@ -37,6 +37,17 @@ class DriveDatesTest {
     }
 
     @Test
+    fun parsesWhatsAppFileNameWrappedInUploadUuidAndHash() {
+        // Real shape seen on MEGA: a prior upload step (ArchivePaths.fileName)
+        // wraps the original name in a UUID prefix and a short hash suffix.
+        val epochMs = parseWhatsAppFileName(
+            "d32cb200-2fdf-408d-a3d3-92f862c45f4b-IMG-20230320-WA0002-870cb7b9.jpg",
+            TimeZone.UTC,
+        )
+        assertEquals("2023-03-20T00:00:00Z", Instant.fromEpochMilliseconds(epochMs!!).toString())
+    }
+
+    @Test
     fun parsesBareCameraTimestampFileName() {
         val epochMs = parseCameraFileName("20240615_192409.jpg", TimeZone.UTC)
         assertEquals("2024-06-15T19:24:09Z", Instant.fromEpochMilliseconds(epochMs!!).toString())
@@ -58,6 +69,15 @@ class DriveDatesTest {
     fun parsesScreenshotTimestampFileName() {
         val epochMs = parseCameraFileName("Screenshot_20250223_150957_Maps.jpg", TimeZone.UTC)
         assertEquals("2025-02-23T15:09:57Z", Instant.fromEpochMilliseconds(epochMs!!).toString())
+    }
+
+    @Test
+    fun parsesCameraTimestampWrappedInUploadUuidAndHash() {
+        val epochMs = parseCameraFileName(
+            "05dfb567-233c-4bbf-bca9-f2d560c9b9be-20261125_130635-980c78c6.jpg",
+            TimeZone.UTC,
+        )
+        assertEquals("2026-11-25T13:06:35Z", Instant.fromEpochMilliseconds(epochMs!!).toString())
     }
 
     @Test

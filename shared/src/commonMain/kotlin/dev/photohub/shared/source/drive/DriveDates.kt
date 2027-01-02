@@ -63,8 +63,14 @@ internal fun parseExifDateTime(
     }.getOrNull()
 }
 
-/** `IMG-YYYYMMDD-WA####.*`, the filename WhatsApp gives a saved photo or video. */
-private val whatsAppFileNamePattern = Regex("""^(?:IMG|VID)-(\d{4})(\d{2})(\d{2})-WA\d+""")
+/**
+ * `IMG-YYYYMMDD-WA####.*`, the filename WhatsApp gives a saved photo or
+ * video. Not anchored to the start: a prior upload step (see
+ * ArchivePaths.fileName) commonly wraps this in a UUID prefix and a hash
+ * suffix (`<uuid>-IMG-20230320-WA0002-<hash>.jpg`), and the literal
+ * IMG/VID ... WA#### text is specific enough not to need one.
+ */
+private val whatsAppFileNamePattern = Regex("""(?:IMG|VID)-(\d{4})(\d{2})(\d{2})-WA\d+""")
 
 /**
  * `YYYYMMDD_HHMMSS` or `YYYYMMDD-HHMMSS`, optionally prefixed by a camera/gallery
@@ -73,9 +79,15 @@ private val whatsAppFileNamePattern = Regex("""^(?:IMG|VID)-(\d{4})(\d{2})(\d{2}
  * `..._1.mp4`). This is the single most common filename shape for a library that
  * was never uploaded through Silly itself — it covers the large majority of a
  * MEGA account's files once WhatsApp's dash form has already been tried.
+ *
+ * Not anchored to the start (a leading digit boundary is still
+ * required, so it will not match the middle of a longer digit run such
+ * as a hash or an FB_IMG epoch number): device filenames are often
+ * wrapped in a UUID prefix and a hash suffix by a prior upload step
+ * (see ArchivePaths.fileName).
  */
 private val cameraFileNamePattern =
-    Regex("""^(?:IMG|VID|PANO|MVIMG|Screenshot)?[_-]?(\d{4})(\d{2})(\d{2})[_-](\d{2})(\d{2})(\d{2})""")
+    Regex("""(?<![0-9])(?:IMG|VID|PANO|MVIMG|Screenshot)?[_-]?(\d{4})(\d{2})(\d{2})[_-](\d{2})(\d{2})(\d{2})""")
 
 /**
  * `YYYY-MM-DD HH.MM.SS` (a common export-tool naming) and `WhatsApp Image/Video
@@ -93,7 +105,7 @@ private val dottedDateTimePattern =
  * truth than a bulk-upload timestamp years later, and it is all this shape
  * of filename carries.
  */
-private val facebookFileNamePattern = Regex("""^FB_IMG_(\d{13})""")
+private val facebookFileNamePattern = Regex("""FB_IMG_(\d{13})""")
 
 /**
  * Tries every filename convention this file recognizes, in order from most to

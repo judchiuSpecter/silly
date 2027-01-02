@@ -25,8 +25,15 @@ actual suspend fun readPhotoMetadata(ref: String, mimeType: String): PhotoMetada
             fun text(directory: Directory?, tag: Int): String? =
                 directory?.getString(tag)?.trim()?.takeIf { it.isNotBlank() }
 
+            // getDouble() throws MetadataException when the tag is simply
+            // absent (common: not every camera writes ISO/aperture/focal
+            // length), which used to blow up the whole runCatching block
+            // below and silently discard originalDate/make/model along with
+            // it for any photo missing just one of these. getDoubleObject()
+            // returns null instead of throwing, so one missing numeric tag
+            // no longer costs the rest of a perfectly good read.
             fun number(directory: Directory?, tag: Int): Double? =
-                directory?.getDouble(tag)?.takeIf { !it.isNaN() }
+                directory?.getDoubleObject(tag)?.takeIf { !it.isNaN() }
 
             val location = runCatching { gps?.geoLocation }.getOrNull()
 
