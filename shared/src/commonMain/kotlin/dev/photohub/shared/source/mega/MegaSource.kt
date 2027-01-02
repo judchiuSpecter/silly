@@ -1,5 +1,6 @@
 package dev.photohub.shared.source.mega
 
+import dev.carlsen.mega.model.MegaException
 import dev.carlsen.mega.model.Node
 import dev.carlsen.mega.util.CancellationToken
 import dev.photohub.shared.auth.MegaAccountFactory.Account
@@ -17,6 +18,7 @@ import dev.photohub.shared.source.MediaSource
 import dev.photohub.shared.source.MediaTypes
 import dev.photohub.shared.source.drive.parseExifDateTime
 import dev.photohub.shared.source.drive.parseFileNameCaptureDate
+import kotlinx.coroutines.delay
 import kotlinx.io.buffered
 import kotlinx.io.files.Path as KxPath
 import kotlinx.io.files.SystemFileSystem
@@ -467,13 +469,30 @@ class MegaSource(
 
         suspend fun flush() {
             if (pendingFlush.isEmpty()) return
-            // Re-read right before writing rather than reusing baseline: a
-            // long run must not stomp an edit/upload that recorded its own
-            // manifest entry while this was still downloading.
-            val (folder, existing, current) = readDateManifestForWrite()
-            writeDateManifest(folder, existing, current + pendingFlush)
-            totalUpdated += pendingFlush.size
-            pendingFlush.clear()
+            // MEGA's API is flaky enough (request timeouts, transient -9s)
+            // that a single failed flush used to abort the *entire* scan via
+            // the outer runCatching, discarding hours of already-scanned
+            // progress along with it. A few retries with backoff absorb that
+            // flakiness; only a truly persistent failure should still bubble
+            // up and fail the run.
+            var lastError: Throwable? = null
+            repeat(FLUSH_RETRIES) { attempt ->
+                try {
+                    // Re-read right before writing rather than reusing
+                    // baseline: a long run must not stomp an edit/upload that
+                    // recorded its own manifest entry while this was still
+                    // downloading.
+                    val (folder, existing, current) = readDateManifestForWrite()
+                    writeDateManifest(folder, existing, current + pendingFlush)
+                    totalUpdated += pendingFlush.size
+                    pendingFlush.clear()
+                    return
+                } catch (t: Throwable) {
+                    lastError = t
+                    if (attempt < FLUSH_RETRIES - 1) delay(FLUSH_RETRY_DELAY_MS)
+                }
+            }
+            throw lastError ?: MegaException("Manifest flush failed")
         }
 
         try {
@@ -554,5 +573,11 @@ class MegaSource(
 
         /** How many newly-dated items to batch before writing the manifest back to MEGA. */
         const val FLUSH_EVERY = 25
+
+        /** Retry budget for a single manifest flush before giving up on the whole run. */
+        const val FLUSH_RETRIES = 5
+
+        /** Backoff between flush retries; MEGA's transient errors clear up within seconds. */
+        const val FLUSH_RETRY_DELAY_MS = 5_000L
     }
 }
